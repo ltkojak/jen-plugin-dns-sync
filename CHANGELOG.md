@@ -1,5 +1,19 @@
 # Local DNS Sync Plugin — Changelog
 
+## [1.2.0] - 2026-12-05
+
+DNS Sync now reads Kea's leases and reservations through Jen (7.3.0) and no longer from Kea's MySQL tables. What a sync adds, updates and removes is unchanged. `requires_jen` is now 7.3.0, the manifest lists `kea_stores` as `sql` and `api`, and there is no migration.
+
+### Changed: the lease and reservation sources ask Jen, so they work wherever Kea keeps its data
+
+The lease source and the reservation source used to query `lease4` and `hosts` in Kea's MySQL database directly, so they worked only on an install whose Kea keeps its data there. They now ask Jen for the current leases of each subnet and for Kea's reservations, and Jen answers the same whether Kea keeps them in PostgreSQL, in a lease file or in its configuration file. On a MySQL install a reservation kept in Kea's configuration file is now seen too. A name with no hostname, a reservation with no address and a reservation outside the DNS server's subnets are left out as before, and a read that fails still logs the same warning and gives no rows from that source.
+
+### Fixed: a sync never plans from a source it could not read
+
+When the leases or the reservations could not be read, the source was taken as empty, and a sync removes every record of its own that is no longer wanted: one failed read could remove every record DNS Sync had put on the DNS server. Reading through Jen makes a failed read more likely than it was, since Kea itself must answer. A source that cannot be read now stops that sync before anything is planned. The server's row shows "Jen could not read Kea's leases or reservations, so nothing was changed; the details are in Jen's log.", the failure alert is sent as for any failed sync, and Preview shows the same sentence. A source the server is not set to use is no longer read at all.
+
+This version needs Jen 7.3.0.
+
 ## [1.1.6] - 2026-11-22
 
 Words and page polish from the look over the pages of Jen 7.2.0-beta.5. What a sync adds, updates and removes is unchanged. `requires_jen` (5.68.0) and `plugin_api` (3) are unchanged, and there is no migration.

@@ -127,6 +127,9 @@ bp = Blueprint(
 
 _KINDS = ("pihole", "adguard")
 _SOURCES = ("leases", "reservations", "ipam")
+_SOURCE_FAILED = (
+    "Jen could not read Kea's leases or reservations, so nothing was changed; the details are in Jen's log."
+)
 
 _HTTP_TIMEOUT_S = 10
 _DEBOUNCE_DELAY_S = 10
@@ -148,6 +151,11 @@ _EVENT_KINDS = (
 
 class _SyncError(Exception):
     pass
+
+
+class _SourceFailed(Exception):
+    """(1.2.0) Kea's leases or its reservations could not be read. Never an empty source: the planner removes every record of
+    Jen's that is not in the desired set, so "could not read" taken for "none" would empty the DNS server."""
 
 
 # ── Pure: name normalisation, the planner, the Pi-hole line format ─────────────
@@ -462,17 +470,16 @@ def _get_db():
     return get_jen_db()
 
 
-def _get_kea_db():
-    from jen.plugin_api import get_kea_db
+def _leases4_of_subnet(subnet_id):
+    from jen.plugin_api import leases4_of_subnet
 
-    return get_kea_db()
+    return leases4_of_subnet(subnet_id)
 
 
-def _active_lease4():
-    """Jen's one definition of a CURRENT lease (state 0 AND not past its expiry) - never spelled here (Jen 5.68.0, Q153)."""
-    from jen.plugin_api import ACTIVE_LEASE4
+def _reservations4():
+    from jen.plugin_api import reservations4
 
-    return ACTIVE_LEASE4
+    return reservations4()
 
 
 def _subnet_map():
@@ -542,45 +549,34 @@ def _audit(action, target, detail):
 def _leases_for_subnets(subnet_ids):
     if not subnet_ids:
         return []
-    db = None
     try:
-        db = _get_kea_db()
-        with db.cursor() as cur:
-            cur.execute(
-                f"SELECT inet_ntoa(address) AS ip, hostname, subnet_id FROM lease4 "  # nosec B608 - only `%s` placeholders are interpolated; every value is bound
-                f"WHERE {_active_lease4()} AND hostname IS NOT NULL AND hostname != '' "
-                f"AND subnet_id IN ({in_placeholders(subnet_ids)})",
-                tuple(subnet_ids),
-            )
-            return cur.fetchall()
+        rows = []
+        for sid in subnet_ids:
+            for row in _leases4_of_subnet(sid):
+                if row.get("hostname"):
+                    rows.append({"ip": row["ip"], "hostname": row["hostname"], "subnet_id": row["subnet_id"]})
+        return rows
     except Exception as e:
         logger.warning(f"DNS Sync: lease source failed: {e}")
-        return []
-    finally:
-        if db:
-            db.close()
+        raise _SourceFailed("leases") from e
 
 
 def _reservations_for_subnets(subnet_ids):
     if not subnet_ids:
         return []
-    db = None
     try:
-        db = _get_kea_db()
-        with db.cursor() as cur:
-            cur.execute(
-                f"SELECT inet_ntoa(ipv4_address) AS ip, hostname, dhcp4_subnet_id AS subnet_id FROM hosts "  # nosec B608 - only `%s` placeholders are interpolated; every value is bound
-                f"WHERE ipv4_address IS NOT NULL AND ipv4_address > 0 AND hostname IS NOT NULL AND hostname != '' "
-                f"AND dhcp4_subnet_id IN ({in_placeholders(subnet_ids)})",
-                tuple(subnet_ids),
-            )
-            return cur.fetchall()
+        wanted = {int(s) for s in subnet_ids}
+        rows = []
+        for row in _reservations4():
+            if not row.get("ip") or not row.get("hostname"):
+                continue
+            if row.get("subnet_id") is None or int(row["subnet_id"]) not in wanted:
+                continue
+            rows.append({"ip": row["ip"], "hostname": row["hostname"], "subnet_id": row["subnet_id"]})
+        return rows
     except Exception as e:
         logger.warning(f"DNS Sync: reservation source failed: {e}")
-        return []
-    finally:
-        if db:
-            db.close()
+        raise _SourceFailed("reservations") from e
 
 
 def _ipam_for_subnets(subnet_ids):
@@ -610,8 +606,8 @@ def _desired_for_target(target):
     sources = set((target.get("sources") or "").split(",")) & set(_SOURCES)
     raw = build_desired(
         sources,
-        _leases_for_subnets(subnet_ids),
-        _reservations_for_subnets(subnet_ids),
+        _leases_for_subnets(subnet_ids) if "leases" in sources else [],  # a source the server does not use is not read
+        _reservations_for_subnets(subnet_ids) if "reservations" in sources else [],
         _ipam_for_subnets(subnet_ids),
     )
     desired_with_source, skipped = normalize_desired(raw)
@@ -857,7 +853,12 @@ def _plan_for_target(target, sid=None, session_error=None):
     still returns a plan (add-only, `remote` degrades to an empty set) so PREVIEW can show
     the operator something and say why; a real sync must not act on it —
     `_sync_one_target` aborts when `remote_error` is set."""
-    desired, source_by_name, skipped = _desired_for_target(target)
+    try:
+        desired, source_by_name, skipped = _desired_for_target(target)
+    except _SourceFailed:
+        # (1.2.0) nothing is planned from a source that could not be read; a sync stops on `remote_error`, a Preview shows it
+        nothing = {"add": [], "update": [], "remove": [], "present": []}
+        return nothing, {}, {}, {}, [], _SOURCE_FAILED
     ledger_read = _ledger_for_target(target["id"])
     if ledger_read is None:
         # Nothing is planned against a ledger that could not be read (see `_ledger_for_target`); a sync stops on

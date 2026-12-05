@@ -75,6 +75,8 @@ def _stub_modules():
     api.is_admin_or_above = is_admin_or_above
     api.require_write = require_write
     api.in_placeholders = lambda values: ",".join(["%s"] * len(list(values))) if list(values) else "NULL"
+    api.leases4_of_subnet = lambda subnet_id: []
+    api.reservations4 = list
     jen_pkg = types.ModuleType("jen")
     jen_pkg.plugin_api = api
     sys.modules["jen"] = jen_pkg
@@ -118,7 +120,8 @@ def _stub_jen_plugin_api():
     plugin_api.subscribe = lambda kind, fn: None
     plugin_api.register_investigation_provider = lambda *a, **k: INVESTIGATION_CALLS.append((a, k))
     plugin_api.can_access_subnet = lambda subnet_id, *, allow_unattributed=False: True
-    plugin_api.ACTIVE_LEASE4 = "state = 0 AND expire > NOW()"
+    plugin_api.leases4_of_subnet = lambda subnet_id: []
+    plugin_api.reservations4 = list
     plugin_api.in_placeholders = lambda values: ",".join(["%s"] * len(list(values))) if list(values) else "NULL"
     jen_pkg.plugin_api = plugin_api
     sys.modules["jen"] = jen_pkg
@@ -897,18 +900,91 @@ def main():
         "_investigate: a subject with no name and no address runs no query",
     )
 
-    # ── 1.1.1: only a CURRENT lease feeds the DNS records (Jen's ACTIVE_LEASE4, never a bare state = 0) ──
+    # ── 1.2.0: the Kea reads go through Jen (plugin_api.leases4_of_subnet / reservations4), never Kea's tables ──
     q = load_plugin()
     _stub_jen_plugin_api()
-    kdb = FakeDB([[{"ip": "10.0.0.5", "hostname": "nas", "subnet_id": 1}]])
-    q._get_kea_db = lambda: kdb
-    rows = q._leases_for_subnets([1, 2])
-    sql = " ".join(s[1] for s in kdb.statements)
+    src = pathlib.Path(ROOT, "plugin.py").read_text(encoding="utf-8")
     check(
-        "state = 0 AND expire > NOW()" in sql and "state=0" not in sql,
-        f"_leases_for_subnets: the query asks for a current lease, not a bare state = 0 (got {sql!r})",
+        not any(w in src for w in ("lease4", "FROM hosts", "get_kea_db", "ACTIVE_LEASE4")),
+        "plugin source: no `lease4`, `FROM hosts`, `get_kea_db` or `ACTIVE_LEASE4` (Kea is read through Jen only)",
     )
-    check(rows and rows[0]["hostname"] == "nas", "_leases_for_subnets: the rows come back unchanged")
+
+    asked = []
+
+    def fake_leases(sid):
+        asked.append(sid)
+        return {
+            1: [
+                {"ip": "10.0.0.5", "hostname": "nas", "mac_hex": "AABBCCDDEEFF", "subnet_id": 1},
+                {"ip": "10.0.0.6", "hostname": "", "mac_hex": "", "subnet_id": 1},
+            ],
+            2: [{"ip": "10.0.1.7", "hostname": "cam", "mac_hex": "", "subnet_id": 2}],
+        }.get(sid, [])
+
+    q._leases4_of_subnet = fake_leases
+    rows = q._leases_for_subnets([1, 2])
+    check(asked == [1, 2], f"_leases_for_subnets: one call per subnet id (got {asked})")
+    check(
+        rows
+        == [
+            {"ip": "10.0.0.5", "hostname": "nas", "subnet_id": 1},
+            {"ip": "10.0.1.7", "hostname": "cam", "subnet_id": 2},
+        ],
+        f"_leases_for_subnets: a lease with a hostname is kept, one without is dropped, rows carry ip/hostname/subnet_id only (got {rows})",
+    )
+    check(q._leases_for_subnets([]) == [] and asked == [1, 2], "_leases_for_subnets: no subnets asks nothing")
+
+    def boom(*a):
+        raise RuntimeError("kea away")
+
+    q._leases4_of_subnet = lambda sid: boom() if sid == 2 else fake_leases(sid)
+    try:
+        got = q._leases_for_subnets([1, 2])
+    except q._SourceFailed:
+        got = "raised"
+    check(
+        got == "raised",
+        f"_leases_for_subnets: a raise from any call is the whole source failing: _SourceFailed, never [] (got {got})",
+    )
+
+    reservation_rows = [
+        {"ip": "10.0.0.20", "hostname": "printer", "ident_hex": "AA", "ident_type": 0, "subnet_id": 1},
+        {"ip": "", "hostname": "noaddr", "ident_hex": "BB", "ident_type": 0, "subnet_id": 1},
+        {"ip": "10.0.0.21", "hostname": "", "ident_hex": "CC", "ident_type": 0, "subnet_id": 1},
+        {"ip": "10.0.9.22", "hostname": "elsewhere", "ident_hex": "DD", "ident_type": 0, "subnet_id": 9},
+        {"ip": "10.0.0.23", "hostname": "global", "ident_hex": "EE", "ident_type": 0, "subnet_id": None},
+        {"ip": "10.0.1.24", "hostname": "tv", "ident_hex": "FF", "ident_type": 1, "subnet_id": 2},
+    ]
+    q._reservations4 = lambda: [dict(r) for r in reservation_rows]
+    rows = q._reservations_for_subnets([1, "2"])
+    check(
+        rows
+        == [
+            {"ip": "10.0.0.20", "hostname": "printer", "subnet_id": 1},
+            {"ip": "10.0.1.24", "hostname": "tv", "subnet_id": 2},
+        ],
+        f"_reservations_for_subnets: dropped: no address, no hostname, a subnet not asked for, a global one; kept the rest (got {rows})",
+    )
+    check(q._reservations_for_subnets([]) == [], "_reservations_for_subnets: no subnets gives []")
+    q._reservations4 = boom
+    try:
+        got = q._reservations_for_subnets([1])
+    except q._SourceFailed:
+        got = "raised"
+    check(got == "raised", f"_reservations_for_subnets: a raising wrapper is _SourceFailed, never [] (got {got})")
+    # the planner removes every record of Jen's that is not desired: a source that could not be read plans NOTHING
+    q._ledger_for_target = lambda target_id: ({"printer.lan": "10.0.0.20"}, [])
+    q._fetch_remote = lambda target, sid: {("printer.lan", "10.0.0.20")}
+    row = {"id": 4, "subnet_ids": "[1]", "sources": "reservations", "domain": "lan"}
+    plan, desired, _s, ledger, _sk, why = q._plan_for_target(row)
+    check(
+        plan == {"add": [], "update": [], "remove": [], "present": []} and desired == {} and why == q._SOURCE_FAILED,
+        f"_plan_for_target: reservations that could not be read plan nothing, above all no remove, and say so (got {plan}, {why!r})",
+    )
+    row["sources"] = "ipam"
+    q._ipam_for_subnets = lambda subnet_ids: []
+    why = q._plan_for_target(row)[5]
+    check(why != q._SOURCE_FAILED, f"_plan_for_target: a source the server does not use is not read (got {why!r})")
 
     # ── 1.1.2: the failure alert has no subnet, so it is sent scoped=True: a channel limited to some subnets never receives it ──
     r = load_plugin()  # an untouched copy: p._maybe_alert was replaced by a recorder above

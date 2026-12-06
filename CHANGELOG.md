@@ -1,5 +1,23 @@
 # Local DNS Sync Plugin — Changelog
 
+## [1.2.1] - 2026-12-06
+
+DNS Sync no longer follows a redirect from a DNS server, and a sync stops, instead of removing records, when IPAM's entries or the server's saved subnet selection could not be read. What a sync adds, updates and removes when everything reads is unchanged. `requires_jen` (7.3.0) and `plugin_api` (3) are unchanged, and there is no migration.
+
+### Fixed: a redirect is never followed
+
+Every call to Pi-hole or AdGuard Home carried its credential (the sign-in password, the session id or the Basic login) to whatever address a redirect named. A call now stops at the first answer: an answer that redirects is a failed call, with "The DNS server answered with a redirect (HTTP 302). Jen does not follow a redirect: check the server's address." The address the server redirected to is not requested and is not written to the message or to Jen's log. A failed call is handled as any other failed call: a failed sign-in or a failed read of the server's records ends that sync, and a failed add or removal is listed with the others.
+
+### Fixed: a sync never plans from IPAM entries it could not read
+
+A server that uses IPAM as a source took IPAM's entries as empty when the read failed for any reason, and the sync then removed every record DNS Sync had made from them. Only a missing IPAM Lite table (IPAM Lite is not installed) is still taken as no entries. Any other failure stops that sync before anything is planned, as a failed read of Kea's leases or reservations already did. The sentence on the server's row and in Preview now says "Jen could not read Kea's leases or reservations or IPAM's entries, so nothing was changed; the details are in Jen's log." IPAM is also no longer read at all for a server that does not use it as a source.
+
+### Fixed: a sync never plans from a saved subnet selection it could not read
+
+A saved subnet selection that was damaged was read as "no subnets", and a sync then removed every record of the server. The selection is now checked before a sync, a Preview or the 15-minute reconcile plans anything: it must be a list of subnet numbers (an empty list still means no subnet, and removes the records, as you chose). Otherwise nothing is changed, and the server's row, Preview and the failure alert say "This server's saved subnet selection could not be read. Open the server, choose its subnets again and save." The pages that only show a server read the selection as before.
+
+This version needs Jen 7.3.0.
+
 ## [1.2.0] - 2026-12-05
 
 DNS Sync now reads Kea's leases and reservations through Jen (7.3.0) and no longer from Kea's MySQL tables. What a sync adds, updates and removes is unchanged. `requires_jen` is now 7.3.0, the manifest lists `kea_stores` as `sql` and `api`, and there is no migration.

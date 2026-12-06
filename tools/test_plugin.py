@@ -758,9 +758,20 @@ def main():
     p._leases_for_subnets = lambda ids: []
     p._reservations_for_subnets = lambda ids: []
     p._ipam_for_subnets = lambda ids: []
-    for shape in ('{"a": 1}', "[1, 2]"):
-        p._desired_for_target({"subnet_ids": shape, "sources": "leases"})
-    check(True, "_desired_for_target: goes through _target_subnets and never raises on either shape above")
+    # (1.2.1, converted) the sync side no longer takes a malformed scope for "no subnet": a JSON object is _ScopeInvalid, a list is read
+    sc = load_plugin()  # an untouched copy: p._desired_for_target was replaced above
+    _stub_jen_plugin_api()
+    sc._leases_for_subnets = sc._reservations_for_subnets = sc._ipam_for_subnets = lambda ids: []
+    sc._desired_for_target({"subnet_ids": "[1, 2]", "sources": "leases"})
+    try:
+        sc._desired_for_target({"subnet_ids": '{"a": 1}', "sources": "leases"})
+        got = "returned"
+    except sc._ScopeInvalid:
+        got = "raised"
+    check(
+        got == "raised",
+        f"_desired_for_target (converted in 1.2.1): a JSON object as the saved scope is _ScopeInvalid, a list is read (got {got})",
+    )
 
     fdb = FakeDB(selects=[[{"id": 1, "subnet_ids": "[1, 2]"}, {"id": 2, "subnet_ids": "not json"}]])
     p._get_db = lambda: fdb
@@ -1353,6 +1364,373 @@ def main():
         and dns_page.count("<script") == dns_page.count('<script nonce="{{ csp_nonce }}">'),
         "index.html: the new markup carries no inline style and every script tag has its nonce",
     )
+
+    # ══ 1.2.1: a redirect is never followed, and a source or a scope that could not be read stops the sync ══════════════
+    import http.server as _hs
+    import threading as _th
+
+    class _Rec:
+        """A REAL local HTTP server on 127.0.0.1, port 0, in a daemon thread. Every request is recorded; it answers `code`
+        (with a Location when `location` is set) and a small JSON body."""
+
+        def __init__(self, code=200, location=None):
+            self.code, self.location, self.seen = code, location, []
+            outer = self
+
+            class H(_hs.BaseHTTPRequestHandler):
+                def _do(self):
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n:
+                        self.rfile.read(n)
+                    outer.seen.append((self.command, self.path, dict(self.headers.items())))
+                    body = b'{"ok": true}'
+                    self.send_response(outer.code)
+                    if outer.location:
+                        self.send_header("Location", outer.location)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                do_GET = do_POST = do_PUT = do_DELETE = _do
+
+                def log_message(self, *a):
+                    pass
+
+            self.httpd = _hs.ThreadingHTTPServer(("127.0.0.1", 0), H)
+            self.port = self.httpd.server_address[1]
+            self.thread = _th.Thread(target=self.httpd.serve_forever, daemon=True)
+            self.thread.start()
+
+        def stop(self):
+            self.httpd.shutdown()
+            self.httpd.server_close()
+
+    rd = load_plugin()  # an untouched copy: nothing of the plugin is replaced on it
+    _stub_jen_plugin_api()
+    secret_headers = (
+        {"Authorization": "Basic U1lOVEhFVElDX1RFU1RfU0VDUkVU"},  # AdGuard Home's shape
+        {"X-FTL-SID": "SYNTHETIC_TEST_SECRET"},  # Pi-hole's shape
+    )
+    a_srv, b_srv = _Rec(200), _Rec(200)
+    try:
+        for hdrs in secret_headers:
+            status, parsed = rd._http_call("GET", f"http://127.0.0.1:{a_srv.port}/x", headers=hdrs)
+            name = next(iter(hdrs))
+            check(
+                status == 200
+                and parsed == {"ok": True}
+                and {k.lower(): v for k, v in a_srv.seen[-1][2].items()}.get(name.lower()) == hdrs[name],
+                f"_http_call: a direct 200 still works and the server saw {name}",
+            )
+        for code in (301, 302, 303, 307, 308):
+            for host in ("127.0.0.1", "localhost"):
+                outcomes = []
+                a_srv.code = code
+                a_srv.location = f"http://{host}:{b_srv.port}/landed"
+                a_before = len(a_srv.seen)
+                for method in ("GET", "POST"):
+                    for hdrs in secret_headers:
+                        try:
+                            rd._http_call(
+                                method,
+                                f"http://127.0.0.1:{a_srv.port}/x",
+                                headers=hdrs,
+                                body={"k": "v"} if method == "POST" else None,
+                            )
+                            outcomes.append("returned")
+                        except rd._SyncError as e:
+                            leaked = str(b_srv.port) in str(e) or "landed" in str(e)
+                            outcomes.append("leaks Location" if leaked else "raised")
+                check(
+                    outcomes == ["raised"] * 4 and not b_srv.seen and len(a_srv.seen) - a_before == 4,
+                    f"_http_call: a {code} to {host} is a _SyncError for GET and POST with either credential header, "
+                    f"the other server got {len(b_srv.seen)} requests, and the message carries no Location (got {outcomes})",
+                )
+        # the real callers, against a server that redirects
+        for code in (301, 302, 303, 307, 308):
+            a_srv.code, a_srv.location = code, f"http://127.0.0.1:{b_srv.port}/landed"
+            ag = {"url": f"http://127.0.0.1:{a_srv.port}", "domain": "lan", "allow_self_signed": 0, "credential": ""}
+            ph = dict(ag, kind="pihole")
+            calls = {
+                "_adguard_fetch_remote": lambda ag=ag: rd._adguard_fetch_remote(ag),
+                "_adguard_apply": lambda ag=ag: rd._adguard_apply(ag, "add", "10.0.0.5", "nas"),
+                "_pihole_fetch_remote": lambda ph=ph: rd._pihole_fetch_remote(ph, "SYNTHETIC_TEST_SECRET"),
+                "_pihole_apply": lambda ph=ph: rd._pihole_apply(ph, "SYNTHETIC_TEST_SECRET", "PUT", "10.0.0.5", "nas"),
+                "_pihole_sid (sign-in)": lambda ph=ph: rd._pihole_sid(ph),
+            }
+            got = {}
+            for label, fn in calls.items():
+                try:
+                    fn()
+                    got[label] = "returned"
+                except rd._SyncError:
+                    got[label] = "raised"
+                except Exception as e:  # the old code follows the redirect and then chokes on what it lands on
+                    got[label] = f"crashed ({type(e).__name__})"
+            check(
+                set(got.values()) == {"raised"} and not b_srv.seen,
+                f"a {code} answered to each of the five real calls is a _SyncError and the other server got nothing (got {got})",
+            )
+        # the sign-out of a Pi-hole session: a redirect there is logged and ends it, no second request
+        a_srv.code = 302
+        before = len(a_srv.seen)
+        rd._pihole_logout({"url": f"http://127.0.0.1:{a_srv.port}", "allow_self_signed": 0}, "SYNTHETIC_TEST_SECRET")
+        check(
+            len(a_srv.seen) - before == 1 and not b_srv.seen,
+            "_pihole_logout: a redirect at sign-out is one request, swallowed as before, and nothing reaches the other server",
+        )
+    finally:
+        a_srv.stop()
+        b_srv.stop()
+
+    # ── a source or a scope that could not be read: the nothing-plan, and a sync that does nothing ──────────────────────
+    class FailDB:
+        def __init__(self, exc):
+            self.exc, self.statements = exc, []
+
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=()):
+            self.statements.append(sql)
+            raise self.exc
+
+        def close(self):
+            pass
+
+        def commit(self):
+            pass
+
+    class _PermErr(Exception):
+        pass
+
+    class _GoneErr(Exception):
+        pass
+
+    class _NoTable(Exception):
+        pass
+
+    class _NoTableErrno(Exception):
+        errno = 1146
+
+    NOTHING = {"add": [], "update": [], "remove": [], "present": []}
+
+    def planner_copy(ledger):
+        w = load_plugin()
+        _stub_jen_plugin_api()
+        w.touched = {"ledger": 0, "fetch": 0}
+
+        def ledger_read(target_id):
+            w.touched["ledger"] += 1
+            return dict(ledger), []
+
+        def fetch(target, sid=None):
+            w.touched["fetch"] += 1
+            return {(n, ip) for n, ip in ledger.items()}
+
+        w._ledger_for_target, w._fetch_remote = ledger_read, fetch
+        w._leases4_of_subnet = lambda sid: []
+        w._reservations4 = list
+        return w
+
+    def sync_events(w, target, later_db):
+        """Run `_sync_locked` for `target`: the first `_get_db` loads the row, every later one is `later_db()`."""
+        events = {"add": [], "remove": [], "ledger_write": [], "result": [], "alert": [], "db_calls": 0}
+        loader = FakeDB(selects=[dict(target, enabled=1, previewed_at=datetime(2026, 12, 6))])
+
+        def get_db():
+            events["db_calls"] += 1
+            if events["db_calls"] == 1:
+                return loader
+            return later_db()
+
+        class _NoSession:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *a):
+                return False
+
+        w._get_db = get_db
+        w._remote_session = lambda t: _NoSession()
+        w._apply_add = lambda t, sid, name, ip: events["add"].append(name)
+        w._apply_remove = lambda t, sid, name, ip: events["remove"].append(name)
+        w._update_ledger = lambda tid, ups, rems: events["ledger_write"].append((ups, rems))
+        w._record_sync_result = lambda tid, err: events["result"].append(err)
+        w._maybe_alert = lambda t, err: events["alert"].append(err)
+        w._sync_locked(target["id"])
+        return events
+
+    ledger_one = {"nas": "10.0.0.5"}
+    ipam_row = {"id": 4, "name": "dns", "kind": "adguard", "subnet_ids": "[1]", "sources": "ipam", "domain": "lan"}
+    for label, make_db in (
+        ("a permission error on the query", lambda: FailDB(_PermErr(1142, "SELECT command denied"))),
+        ("a lost connection on the query", lambda: FailDB(_GoneErr(2013, "Lost connection to MySQL server"))),
+        ("_get_db itself failing", None),
+    ):
+        w = planner_copy(ledger_one)
+
+        def later(make_db=make_db):
+            if make_db is None:
+                raise _GoneErr(2003, "cannot connect")
+            return make_db()
+
+        w._get_db = later
+        plan, desired, _s, led, _sk, why = w._plan_for_target(dict(ipam_row))
+        check(
+            plan == NOTHING and desired == {} and led == {} and why == w._SOURCE_FAILED,
+            f"_plan_for_target, ipam source: {label} plans nothing and says so (got {plan}, {why!r})",
+        )
+        check(
+            w.touched == {"ledger": 0, "fetch": 0},
+            f"_plan_for_target, ipam source: {label} reads no ledger and fetches nothing from the DNS server (got {w.touched})",
+        )
+        w = planner_copy(ledger_one)
+        fdb = []
+
+        def later2(make_db=make_db, fdb=fdb):
+            if make_db is None:
+                raise _GoneErr(2003, "cannot connect")
+            fdb.append(make_db())
+            return fdb[-1]
+
+        ev = sync_events(w, dict(ipam_row), later2)
+        statements = [s for d_ in fdb for s in d_.statements]
+        check(
+            ev["add"] == []
+            and ev["remove"] == []
+            and ev["ledger_write"] == []
+            and ev["result"] == [w._SOURCE_FAILED]
+            and ev["alert"] == [w._SOURCE_FAILED]
+            and not any("ds_records" in s for s in statements)
+            and w.touched == {"ledger": 0, "fetch": 0},
+            f"_sync_locked, ipam source: {label} removes and adds nothing, writes no ledger statement, records the failure and alerts (got {ev})",
+        )
+    # IPAM Lite not installed: error 1146 (as args[0], or as .errno) is an empty source and a normal plan
+    for label, exc in (("args[0]", _NoTable(1146, "Table doesn't exist")), ("errno", _NoTableErrno("no such table"))):
+        w = planner_copy({"old": "10.0.0.9"})
+        w._get_db = lambda exc=exc: FailDB(exc)
+        check(w._ipam_for_subnets([1]) == [], f"_ipam_for_subnets: error 1146 ({label}) is IPAM Lite not installed: []")
+        plan, _d, _s, _l, _sk, why = w._plan_for_target(dict(ipam_row))
+        check(
+            why is None and plan["remove"] == ["old"] and w.touched["ledger"] == 1,
+            f"_plan_for_target, ipam source: table missing ({label}) gives a normal plan (got {plan}, {why!r})",
+        )
+    check(
+        w._is_missing_table(_NoTable(1146, "x"))
+        and w._is_missing_table(_NoTableErrno())
+        and not w._is_missing_table(_PermErr(1142, "x"))
+        and not w._is_missing_table(Exception()),
+        "_is_missing_table: 1146 by args[0] or by errno, nothing else",
+    )
+    # a target whose sources do not include ipam never touches ipam_static_entries
+    w = planner_copy({})
+    asked_db = []
+    w._get_db = lambda: asked_db.append(1) or FailDB(AssertionError("ipam_static_entries was queried"))
+    plan, _d, _s, _l, _sk, why = w._plan_for_target(dict(ipam_row, sources="leases,reservations"))
+    check(
+        why is None and asked_db == [],
+        f"_plan_for_target: a server whose sources do not include ipam issues no statement on ipam_static_entries (got {asked_db}, {why!r})",
+    )
+    # IPAM installed: no rows, and rows
+    w = planner_copy({})
+    w._get_db = lambda: FakeDB(selects=[[]])
+    plan, _d, _s, _l, _sk, why = w._plan_for_target(dict(ipam_row))
+    check(
+        why is None and plan["add"] == [],
+        f"_plan_for_target, ipam installed with no rows plans as before (got {plan}, {why!r})",
+    )
+    w = planner_copy({})
+    ipam_db = FakeDB(selects=[[{"ip": "10.0.0.5", "hostname": "nas", "subnet_id": 1}]])
+    w._get_db = lambda: ipam_db
+    plan, _d, _s, _l, _sk, why = w._plan_for_target(dict(ipam_row))
+    check(
+        why is None
+        and plan["add"] == [("nas", "10.0.0.5")]
+        and any("ipam_static_entries" in s[1] for s in ipam_db.statements),
+        f"_plan_for_target, ipam installed with rows plans their names as before (got {plan}, {why!r})",
+    )
+
+    # the saved subnet scope
+    bad_scopes = {
+        "not JSON": "not json",
+        "a JSON object": '{"a": 1}',
+        "a list holding a string that is not digits": '["abc"]',
+        "a list holding true": "[true]",
+        "a list holding a float": "[1.5]",
+        "a list holding null": "[null]",
+        "JSON null": "null",
+        "a JSON number": "5",
+        "a missing value": "__missing__",
+        "None": None,
+        "an empty string": "",
+    }
+    scope_sentence = (
+        "This server's saved subnet selection could not be read. Open the server, choose its subnets again and save."
+    )
+    for label, value in bad_scopes.items():
+        row = {"id": 4, "name": "dns", "kind": "adguard", "sources": "leases", "domain": "lan"}
+        if value != "__missing__":
+            row["subnet_ids"] = value
+        w = planner_copy(ledger_one)
+        plan, desired, _s, led, _sk, why = w._plan_for_target(dict(row))
+        check(
+            plan == NOTHING and desired == {} and why == scope_sentence and w.touched == {"ledger": 0, "fetch": 0},
+            f"_plan_for_target, scope {label}: the nothing-plan with the saved-selection sentence, no ledger read, no fetch (got {plan}, {why!r})",
+        )
+        w = planner_copy(ledger_one)
+        fdb = []
+        ev = sync_events(w, dict(row), lambda fdb=fdb: fdb.append(FakeDB()) or fdb[-1])
+        statements = [s[1] for d_ in fdb for s in d_.statements]
+        check(
+            ev["add"] == []
+            and ev["remove"] == []
+            and ev["ledger_write"] == []
+            and ev["result"] == [scope_sentence]
+            and ev["alert"] == [scope_sentence]
+            and statements == [],
+            f"_sync_locked, scope {label}: nothing removed or added, no ledger statement, the failure recorded and alerted though the ledger holds a record (got {ev})",
+        )
+    check(
+        scope_sentence == w._SCOPE_INVALID and not issubclass(w._ScopeInvalid, w._SourceFailed),
+        "_ScopeInvalid is its own exception, not a _SourceFailed, with the given sentence",
+    )
+    for label, value, want in (
+        ("[]", "[]", []),
+        ("[1, 2]", "[1, 2]", [1, 2]),
+        ('"[1, 2]" as a string', "[1, 2]", [1, 2]),
+        ('["3"]', '["3"]', [3]),
+        ("an already-decoded list", [4, "5"], [4, 5]),
+    ):
+        w = planner_copy(ledger_one)
+        check(
+            w._target_subnets_strict({"subnet_ids": value}) == want,
+            f"_target_subnets_strict: {label} is a valid scope, {want}",
+        )
+        plan, _d, _s, _l, _sk, why = w._plan_for_target(
+            {"id": 4, "subnet_ids": value, "sources": "leases", "domain": "lan"}
+        )
+        check(why is None, f"_plan_for_target: scope {label} plans as before (got {why!r})")
+    w = planner_copy(ledger_one)
+    plan = w._plan_for_target({"id": 4, "subnet_ids": "[]", "sources": "leases", "domain": "lan"})[0]
+    check(
+        plan["remove"] == ["nas"],
+        f"_plan_for_target: an empty scope with a ledger record DOES plan its removal, the operator's own choice (got {plan})",
+    )
+    check(
+        w._target_subnets({"subnet_ids": "not json"}) == [] and w._target_subnets({"subnet_ids": "[3]"}) == [3],
+        "_target_subnets: the tolerant reader the pages use is as it was",
+    )
+
+    src_now = pathlib.Path(ROOT, "plugin.py").read_text(encoding="utf-8")
+    check("urlopen(" not in src_now, "plugin source: no `urlopen(` (every call goes through the no-redirect opener)")
 
     if failures:
         print(f"\n{len(failures)} check(s) failed")

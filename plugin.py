@@ -127,8 +127,9 @@ bp = Blueprint(
 
 _KINDS = ("pihole", "adguard")
 _SOURCES = ("leases", "reservations", "ipam")
-_SOURCE_FAILED = (
-    "Jen could not read Kea's leases or reservations, so nothing was changed; the details are in Jen's log."
+_SOURCE_FAILED = "Jen could not read Kea's leases or reservations or IPAM's entries, so nothing was changed; the details are in Jen's log."
+_SCOPE_INVALID = (
+    "This server's saved subnet selection could not be read. Open the server, choose its subnets again and save."
 )
 
 _HTTP_TIMEOUT_S = 10
@@ -154,8 +155,13 @@ class _SyncError(Exception):
 
 
 class _SourceFailed(Exception):
-    """(1.2.0) Kea's leases or its reservations could not be read. Never an empty source: the planner removes every record of
-    Jen's that is not in the desired set, so "could not read" taken for "none" would empty the DNS server."""
+    """(1.2.0) Kea's leases or its reservations (1.2.1: or IPAM Lite's entries) could not be read. Never an empty source: the
+    planner removes every record of Jen's that is not in the desired set, so "could not read" taken for "none" would empty the
+    DNS server."""
+
+
+class _ScopeInvalid(Exception):
+    """(1.2.1) The DNS server's saved subnet selection could not be read. Not a `_SourceFailed`: it has its own sentence."""
 
 
 # ── Pure: name normalisation, the planner, the Pi-hole line format ─────────────
@@ -579,7 +585,16 @@ def _reservations_for_subnets(subnet_ids):
         raise _SourceFailed("reservations") from e
 
 
+def _is_missing_table(error):
+    """Pure: True when `error` is MySQL/MariaDB's "table does not exist" (1146), however the driver carries the code."""
+    args = getattr(error, "args", ())
+    code = args[0] if args else None
+    return code == 1146 or getattr(error, "errno", None) == 1146
+
+
 def _ipam_for_subnets(subnet_ids):
+    """IPAM Lite's entries for these subnets. `[]` only when IPAM Lite is not installed (its table does not exist);
+    any other failure is `_SourceFailed`, never an empty source (the planner removes what is not wanted)."""
     if not subnet_ids:
         return []
     db = None
@@ -593,22 +608,52 @@ def _ipam_for_subnets(subnet_ids):
                 tuple(subnet_ids),
             )
             return cur.fetchall()
-    except Exception:
-        return []  # IPAM Lite not installed, or its table not yet migrated
+    except Exception as e:
+        if _is_missing_table(e):
+            return []  # IPAM Lite is not installed, or its table is not yet migrated
+        logger.warning(f"DNS Sync: IPAM source failed: {type(e).__name__}")
+        raise _SourceFailed("ipam") from e
     finally:
         if db:
             db.close()
 
 
+def _target_subnets_strict(target):
+    """The saved subnet scope as a list of ints, or `_ScopeInvalid`. Valid is a JSON list (or a list) whose every element is an
+    int that is not a bool, or a string of digits; `[]` is valid and means no subnet. `_target_subnets` tolerates anything and
+    answers `[]`, which is fine for a page that only shows, and wrong for a sync: it would read as "wants nothing" and remove
+    every record."""
+    raw = target.get("subnet_ids")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError as e:
+            raise _ScopeInvalid("subnet_ids") from e
+    if not isinstance(raw, list):
+        raise _ScopeInvalid("subnet_ids")
+    out = []
+    for v in raw:
+        if isinstance(v, bool):
+            raise _ScopeInvalid("subnet_ids")
+        if isinstance(v, int):
+            out.append(v)
+        elif isinstance(v, str) and v.isascii() and v.isdigit():
+            out.append(int(v))
+        else:
+            raise _ScopeInvalid("subnet_ids")
+    return out
+
+
 def _desired_for_target(target):
-    """(desired `{name: ip}`, source_by_name `{name: source}`, skipped)."""
-    subnet_ids = _target_subnets(target)  # tolerates a list or malformed JSON; a bare json.loads did not
+    """(desired `{name: ip}`, source_by_name `{name: source}`, skipped). Raises `_ScopeInvalid` for a saved scope that cannot be
+    read and `_SourceFailed` for a source that could not be read."""
+    subnet_ids = _target_subnets_strict(target)
     sources = set((target.get("sources") or "").split(",")) & set(_SOURCES)
     raw = build_desired(
         sources,
         _leases_for_subnets(subnet_ids) if "leases" in sources else [],  # a source the server does not use is not read
         _reservations_for_subnets(subnet_ids) if "reservations" in sources else [],
-        _ipam_for_subnets(subnet_ids),
+        _ipam_for_subnets(subnet_ids) if "ipam" in sources else [],
     )
     desired_with_source, skipped = normalize_desired(raw)
     desired = {name: ip for name, (ip, _source) in desired_with_source.items()}
@@ -654,13 +699,27 @@ def _ssl_context(url, allow_self_signed):
     return ctx
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is never followed: the request carries a credential that belongs to the configured address alone."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_no_redirect(req, timeout, context):
+    handlers = [_NoRedirect()]
+    if context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
+
+
 def _http_call(method, url, headers=None, body=None, allow_self_signed=False):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data, method=method, headers=dict(headers or {}))
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S, context=_ssl_context(url, allow_self_signed)) as resp:
+        with _open_no_redirect(req, _HTTP_TIMEOUT_S, _ssl_context(url, allow_self_signed)) as resp:
             raw = resp.read().decode("utf-8", "replace")
             status = resp.status
     except urllib.error.HTTPError as e:
@@ -668,6 +727,10 @@ def _http_call(method, url, headers=None, body=None, allow_self_signed=False):
         status = e.code
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise _SyncError(str(e)[:200]) from e
+    if 300 <= status <= 399:
+        raise _SyncError(
+            f"The DNS server answered with a redirect (HTTP {status}). Jen does not follow a redirect: check the server's address."
+        )
     parsed = None
     if raw:
         try:
@@ -859,6 +922,10 @@ def _plan_for_target(target, sid=None, session_error=None):
         # (1.2.0) nothing is planned from a source that could not be read; a sync stops on `remote_error`, a Preview shows it
         nothing = {"add": [], "update": [], "remove": [], "present": []}
         return nothing, {}, {}, {}, [], _SOURCE_FAILED
+    except _ScopeInvalid:
+        logger.error(f"DNS Sync: the saved subnet selection of target {target.get('id')} could not be read")
+        nothing = {"add": [], "update": [], "remove": [], "present": []}
+        return nothing, {}, {}, {}, [], _SCOPE_INVALID
     ledger_read = _ledger_for_target(target["id"])
     if ledger_read is None:
         # Nothing is planned against a ledger that could not be read (see `_ledger_for_target`); a sync stops on

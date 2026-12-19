@@ -2,11 +2,11 @@
 
 Pushes DHCP names — from active leases, Kea reservations, and [IPAM Lite](https://github.com/ltkojak/jen-plugin-ipam) entries — into [Pi-hole](https://pi-hole.net/) or [AdGuard Home](https://adguard.com/adguard-home/overview.html)'s local DNS, so a name like `nas.lan` resolves on the LAN without Kea DDNS, which assumes a BIND-style server most homelabs don't run.
 
-> **IPv4 only.** DNS Sync tracks IPv4 addresses. This isn't a bug or a gap to report — it's a deliberate scope decision, the same one every other bundled plugin makes.
+> **IPv4 records, and IPv6 records on request.** DNS Sync writes A records. With Jen 7.4.0, a DNS server can also get AAAA records for the IPv6 addresses of its clients: turn on "Publish IPv6 (AAAA) records" for it (see below). It is off for every DNS server until you turn it on.
 
 ## Requirements
 
-- [Jen](https://github.com/ltkojak/jen-kea) v5.68.0 or later
+- [Jen](https://github.com/ltkojak/jen-kea) v7.4.0 or later
 - A Pi-hole v6 install (the REST API introduced with `pihole-FTL` v6) or an AdGuard Home install with its `/control` API reachable from the Jen host
 
 ## Why a ledger, not a mirror
@@ -20,6 +20,21 @@ The other side of that rule (since 1.1.4): a record Jen made whose ledger row ha
 A DNS server you add to DNS Sync is an **all-known object**: Jen holds its credential and pushes to it the names of every subnet it lists. Acting on it (Preview, Enable, Pause) needs access to *every* one of those subnets; adding and removing a DNS server is for accounts that can see every subnet; a DNS server that lists no subnet is for those accounts alone. Only *seeing* is scoped: one accessible subnet is enough to see that a DNS server is listed, and its record list and Unbound export are filtered record by record by where each address lives. A DNS server you cannot see is answered like one that does not exist. Viewers can look but never change anything.
 
 What DNS Sync writes records to is called a *DNS server* on the page and in this file since 1.1.6. Earlier versions said *target*, and the route paths (`/network/dns-sync/targets/...`), the `ds_targets` table, the audit actions `DNSSYNC_ADD_TARGET` and `DNSSYNC_DELETE_TARGET` and the lines in Jen's log still do.
+
+## IPv6 (AAAA) records
+
+Each DNS server has a switch, **Publish IPv6 (AAAA) records**. It is shown only while IPv6 is on in Jen, and it is off until you turn it on, so an update never adds a record to your DNS unasked. With it on, that DNS server gets, beside its A records:
+
+- an AAAA record for each current IPv6 lease (an address, `IA_NA`) that has a hostname, and for the first address of each IPv6 reservation that has one. A delegated prefix (`IA_PD`) and a temporary address (`IA_TA`) never become a record, and neither does a reserved prefix.
+- the same name rules, the same sources (a server that does not use leases gets no AAAA records from leases, and IPAM Lite has none) and the same precedence between a reservation and a lease as the A records.
+- the same scope. A DNS server lists IPv4 subnets; an IPv6 record is in that scope when its IPv6 subnet is paired with one of them (the pairing is set in Jen). An IPv6 subnet with no pair is in no DNS server's scope, and its records are for an account that can see every subnet only.
+- one AAAA record per name. Where a client holds several IPv6 addresses under one name, its reservation's first address wins; with no reservation, the lease with the lowest address does. Two different clients with one name get `-2`, `-3` as two IPv4 clients do.
+
+Removal still comes only from Jen's ledger, which now keeps the family of each record. An AAAA record that Jen did not write is never changed or removed, and one that is already on the server for a name and address Jen wants is left alone and not taken into the ledger. Turning the switch off removes the AAAA records Jen wrote at the next sync, as turning a source off removes its A records. Turning it on clears the DNS server's preview: Preview it again before it syncs, so the AAAA records it would add are seen first.
+
+While IPv6 is off in Jen, the IPv6 sources are not read and the AAAA records already written stay as they are. The DNS server's row says so. A sync stops, and removes nothing, when Kea's IPv6 leases or reservations cannot be read, exactly as for the IPv4 ones, and the row says which source it was.
+
+On Pi-hole an AAAA record is a `dns.hosts` line with an IPv6 address (`2001:db8::10 nas`). That format is built from Pi-hole's documentation and was never run against a real Pi-hole. On AdGuard Home it is a DNS rewrite whose answer is the IPv6 address; that was measured against a real AdGuard Home v1.0.2 (two entries with one domain, the delete matching the answer as text, the list answering `[]` when it holds nothing). The Unbound export gains `IN AAAA` lines.
 
 ## Mandatory preview
 
@@ -36,6 +51,7 @@ A DNS server starts paused. The **Preview** button runs the full planner — nor
 - Credentials are stored encrypted and never rendered back — the form just shows a password field, blank, every time. A DNS server's URL is plain text and is printed on the page, so a URL that carries `user:pass@` is refused on save (the credential goes in the password field, AdGuard Home as `user:pass`); a DNS server saved by an earlier version with one in its URL is shown without it. Remove such a DNS server and add it again to clear the stored URL itself.
 - **Recorded, not displayed**: `ds_targets.created_by` (the account that added a DNS server) is written for the audit trail and is not shown anywhere on the page; there is no migration to drop it.
 - **On the Investigation page** (Jen 5.68.0): a card under "What else Jen knows" with the records pushed under a client's name or onto its addresses, per DNS server, and whether they match its lease or reservation
+- **A server's list is read strictly** (1.3.0): a 200 answer that is not the server's list (a login page, an object, `null`) is a failed read, not an empty server. The sync stops and removes nothing, and says so on the DNS server's row
 - **Export "Unbound local-data"**: Unbound has no write API, so any DNS server's current ledger can be downloaded as a ready-to-include `local-data:` snippet instead
 
 ## Installation

@@ -57,6 +57,15 @@ AdguardTeam/AdGuardHome, 2026-09-24. `servers: [{url: /control}]`,
   AdGuard rewrites carry the full domain per record (no server-side
   suffix expansion the way Pi-hole's `expandHosts` does), so this
   plugin builds `"<name>.<target.domain>"` for every AdGuard call.
+  MEASURED against a real AdGuard Home v1.0.2 (2026-12-19, Q279): the list
+  of a server with no rewrite is `[]`; an IPv6 answer has the same shape as an
+  IPv4 one (`"answer": "2001:db8::10"`) and a name with both has TWO entries
+  with the one domain; a delete needs the pair and removes every entry equal on
+  (domain, answer) as STRINGS, so the plugin deletes with the address in the
+  compressed lower-case form it added it in; the list gives an answer back as
+  it was sent (the domain lower-cased, the address not normalized), so the plugin
+  compares addresses in the compressed form and leaves a hand-made entry in
+  another spelling alone.
 
 Design notes
 ────────────
@@ -93,6 +102,22 @@ action runs the planner without applying anything and stamps
 `previewed_at`; the Enable toggle refuses (flash, no state change) when
 `previewed_at IS NULL` — a target genuinely cannot go live without an
 operator having seen what it would do first.
+
+**AAAA records (1.3.0).** A DNS server has one more switch, `publish_ipv6`
+("Publish IPv6 (AAAA) records"), off until somebody turns it on and shown
+only while IPv6 is on in Jen. With it on, the same planner runs a second
+time on the IPv6 names: current IA_NA leases and reservation addresses
+(never a delegated prefix, never IA_TA), under the same name rules, the same
+scope (an IPv6 subnet counts as the IPv4 subnet it is paired with; one with no
+pair is in no server's scope) and the same precedence between a reservation
+and a lease. The ledger keeps one row per (server, name, family), so a name
+may have an A and an AAAA record, and removal still comes only from the ledger,
+family by family: an AAAA record Jen did not write is never changed or removed.
+Where a client holds several IPv6 addresses under one name, the reservation's
+first address wins, else the lease with the lowest address. Turning the switch
+off removes the AAAA records Jen wrote at the next sync, as turning a source off
+removes its A records. While IPv6 is off in Jen the IPv6 sources are not read
+and the AAAA records already written are left as they are.
 """
 
 import contextlib
@@ -127,7 +152,20 @@ bp = Blueprint(
 
 _KINDS = ("pihole", "adguard")
 _SOURCES = ("leases", "reservations", "ipam")
-_SOURCE_FAILED = "Jen could not read Kea's leases or reservations or IPAM's entries, so nothing was changed; the details are in Jen's log."
+_FAMILIES = (4, 6)
+# (1.3.0, BU2) What each source is called in the sentence that names the one that failed.
+_SOURCE_NAMES = {
+    "leases": "Kea's leases",
+    "reservations": "Kea's reservations",
+    "ipam": "IPAM's entries",
+    "leases6": "Kea's IPv6 leases",
+    "reservations6": "Kea's IPv6 reservations",
+}
+_NOT_THE_LIST = (
+    "{server} answered, but not with its list of local DNS records, so nothing was changed. Check the server's address."
+)
+_IPV6_OFF_NOTE = "IPv6 is off in Jen; AAAA records are left as they are."
+_LEDGER_WRITE_FAILED = "The sync ledger could not be written, so what this sync added or removed may not be recorded; the details are in Jen's log."
 _SCOPE_INVALID = (
     "This server's saved subnet selection could not be read. Open the server, choose its subnets again and save."
 )
@@ -157,7 +195,12 @@ class _SyncError(Exception):
 class _SourceFailed(Exception):
     """(1.2.0) Kea's leases or its reservations (1.2.1: or IPAM Lite's entries) could not be read. Never an empty source: the
     planner removes every record of Jen's that is not in the desired set, so "could not read" taken for "none" would empty the
-    DNS server."""
+    DNS server. (1.3.0) `str(failed)` is the key of the source that failed (`_SOURCE_NAMES`), so the sentence can say which."""
+
+
+class _LedgerWriteFailed(Exception):
+    """(1.3.0) A write to the sync ledger failed. Never swallowed: the records are on the DNS server and the ledger is what says
+    they are Jen's, so the sync is a failed sync with its own sentence."""
 
 
 class _ScopeInvalid(Exception):
@@ -165,6 +208,32 @@ class _ScopeInvalid(Exception):
 
 
 # ── Pure: name normalisation, the planner, the Pi-hole line format ─────────────
+
+
+def source_failed_text(source):
+    """Pure: (1.3.0, BU2) the sentence for a sync that stopped because ONE source could not be read, naming it. A key that is not
+    one of `_SOURCE_NAMES` is named as a source Jen could not read, never printed."""
+    what = _SOURCE_NAMES.get(source, "one of its sources")
+    return f"Jen could not read {what}, so nothing was changed; the details are in Jen's log."
+
+
+def ip_family(text):
+    """Pure: 4 or 6 for an IPv4 or an IPv6 address written as `text`, None for anything else (a CNAME answer, junk)."""
+    try:
+        return ipaddress.ip_address(str(text).strip()).version
+    except ValueError:
+        return None
+
+
+def canonical_ip(text):
+    """Pure: the form an address is stored and compared in. An IPv6 address is the compressed lower-case form with no scope
+    and no brackets; an IPv4 address and anything that is not an address are returned as they are."""
+    raw = str(text)
+    try:
+        addr = ipaddress.IPv6Address(raw.strip())
+    except ValueError:
+        return raw
+    return addr.compressed
 
 
 def normalize_name(raw):
@@ -193,7 +262,7 @@ def dedupe_names(candidates):
     for name, ips in by_name.items():
         if len(set(ips)) <= 1:
             continue
-        ordered = sorted(set(ips), key=lambda s: ipaddress.IPv4Address(s))
+        ordered = sorted(set(ips), key=lambda s: ipaddress.ip_address(s))
         for i, ip in enumerate(ordered):
             if i > 0:
                 suffix_for[(name, ip)] = i + 1
@@ -288,16 +357,20 @@ def plan_sync(desired, ledger, remote):
 
 def parse_pihole_hosts_line(line):
     """Pure: `"<ip> <name>"` -> `(ip, name)` | `None` if malformed or
-    the ip isn't a valid IPv4 address."""
+    the ip isn't a valid IPv4 or IPv6 address. (1.3.0) An IPv6 address comes back
+    in the compressed lower-case form (`canonical_ip`), so it compares equal with
+    the one the plan holds. BUILT FROM DOCUMENTATION, never run against a real
+    Pi-hole: Pi-hole's `dns.hosts` entries are hosts-file lines (`"<ip> <name>"`),
+    and a hosts-file line takes an IPv6 address as it takes an IPv4 one."""
     m = _PIHOLE_HOSTS_LINE_RE.match((line or "").strip())
     if not m:
         return None
     ip, name = m.group(1), m.group(2)
     try:
-        ipaddress.IPv4Address(ip)
+        addr = ipaddress.ip_address(ip)
     except ValueError:
         return None
-    return ip, name
+    return (addr.compressed if addr.version == 6 else ip), name
 
 
 def format_pihole_hosts_line(ip, name):
@@ -317,10 +390,15 @@ def adguard_fqdn(name, domain):
     return f"{name}.{domain}"
 
 
-def unbound_export(records, domain):
+def unbound_export(records, domain, records6=None):
     """Pure: Unbound `local-data:` lines for `{name: ip}`, one A record
-    per ledger entry, sorted by name for a stable diff-able download."""
-    lines = [f'local-data: "{name}.{domain}. IN A {ip}"' for name, ip in sorted(records.items())]
+    per ledger entry, sorted by name for a stable diff-able download.
+    (1.3.0) `records6` is the same for the AAAA records; a name with both
+    has its A line and then its AAAA line. Without it the file is the
+    1.2.1 one, byte for byte."""
+    lines = [(name, 0, f'local-data: "{name}.{domain}. IN A {ip}"') for name, ip in records.items()]
+    lines += [(name, 1, f'local-data: "{name}.{domain}. IN AAAA {ip}"') for name, ip in (records6 or {}).items()]
+    lines = [line for _name, _kind, line in sorted(lines)]
     return ("\n".join(lines) + "\n") if lines else ""
 
 
@@ -494,6 +572,37 @@ def _subnet_map():
     return subnet_map()
 
 
+def _subnet6_map():
+    """(1.3.0) Jen's IPv6 subnets, `{id: {"name", "cidr", "paired_subnet4_id"}}`. What is configured, whether or not IPv6 is on. A
+    map that could not be had is `{}`, which attributes no IPv6 address to any subnet: an address in no subnet is for an account
+    that can see every subnet only, so a failure here shows less, never more."""
+    try:
+        from jen.plugin_api import subnet6_map
+
+        return subnet6_map()
+    except Exception as e:
+        logger.warning(f"DNS Sync: the IPv6 subnet map could not be read: {type(e).__name__}")
+        return {}
+
+
+def _ipv6_enabled():
+    from jen.plugin_api import ipv6_enabled
+
+    return ipv6_enabled()
+
+
+def _leases6():
+    from jen.plugin_api import leases6
+
+    return leases6()
+
+
+def _reservations6():
+    from jen.plugin_api import reservations6
+
+    return reservations6()
+
+
 def _accessible_subnets():
     from jen.plugin_api import get_accessible_subnet_map
 
@@ -516,6 +625,15 @@ def _all_subnets_user():
     return _can(None)
 
 
+def _ipv6_is_on():
+    """(1.3.0) Is IPv6 on in Jen? A page and a form ask this and nothing else IPv6: a question that cannot be answered is "off"."""
+    try:
+        return bool(_ipv6_enabled())
+    except Exception as e:
+        logger.warning(f"DNS Sync: could not ask whether IPv6 is on: {type(e).__name__}")
+        return False
+
+
 def _target_subnets(target):
     raw = target.get("subnet_ids") or "[]"
     try:
@@ -524,13 +642,19 @@ def _target_subnets(target):
         return []
 
 
-def _derive_subnet_id(ip, subnet_map):
+def _derive_subnet_id(ip, subnet_map, subnet6_map=None):
     """Pure-in-spirit (no I/O) but kept near its only caller: the Kea
-    subnet id whose CIDR contains `ip`, or None."""
+    subnet id whose CIDR contains `ip`, or None. (1.3.0) An IPv6 address is
+    attributed to the IPv4 subnet its IPv6 subnet is paired with (the longest
+    prefix that contains it): an IPv6 subnet id is not an IPv4 one, so the
+    stored number is always an IPv4 subnet's. No pair, no IPv6 map or no
+    subnet is None: for an account that can see every subnet only."""
     try:
-        addr = ipaddress.IPv4Address(ip)
+        addr = ipaddress.ip_address(str(ip).strip())
     except ValueError:
         return None
+    if addr.version == 6:
+        return paired_subnet4_of(addr, subnet6_map)
     for sid, info in subnet_map.items():
         try:
             if addr in ipaddress.IPv4Network(info["cidr"], strict=False):
@@ -538,6 +662,33 @@ def _derive_subnet_id(ip, subnet_map):
         except ValueError:
             continue
     return None
+
+
+def paired_subnet4_of(addr, subnet6_map):
+    """Pure: the IPv4 subnet id the IPv6 subnet that holds `addr` (an `IPv6Address`) is paired with, or None: no IPv6 map, no subnet
+    that holds it, or one with no pair. Where two prefixes hold it, the longer one decides."""
+    best = None
+    for info in (subnet6_map or {}).values():
+        try:
+            net = ipaddress.IPv6Network(info["cidr"], strict=False)
+        except (KeyError, ValueError):
+            continue
+        if addr in net and (best is None or net.prefixlen > best[0]):
+            best = (net.prefixlen, info.get("paired_subnet4_id"))
+    if best is None or best[1] is None:
+        return None
+    return int(best[1])
+
+
+def pair_of_subnet6(subnet6_id, subnet6_map):
+    """Pure: the IPv4 subnet id an IPv6 subnet id is paired with, or None (no such subnet, or no pair)."""
+    try:
+        info = (subnet6_map or {}).get(int(subnet6_id))
+    except (TypeError, ValueError):
+        return None
+    if not info or info.get("paired_subnet4_id") is None:
+        return None
+    return int(info["paired_subnet4_id"])
 
 
 def _audit(action, target, detail):
@@ -618,6 +769,98 @@ def _ipam_for_subnets(subnet_ids):
             db.close()
 
 
+def _lease_name_key(hostname):
+    """Pure: the text two leases of one client are grouped under: the name the sync would give it (an unusable name is its own text)."""
+    name, _why = normalize_name(hostname)
+    return name or str(hostname).strip().lower()
+
+
+def pick_candidates6(leases, reservations, wanted, subnet6_map):
+    """Pure: (1.3.0) the IPv6 candidates of one DNS server as `(lease entries, reservation entries)`, each entry `{"ip", "hostname",
+    "subnet_id"}` with `ip` in the compressed form and `subnet_id` the IPv4 subnet the entry's IPv6 subnet is paired with.
+
+    `leases` are the rows of `plugin_api.leases6()`, `reservations` the rows of `plugin_api.reservations6()` (either may be None: a
+    source the server does not use). `wanted` is the set of IPv4 subnet ids the server's scope lists. An entry is in the scope when
+    its IPv6 subnet's pair is in it; a subnet with no pair, a global reservation and an unknown subnet are in no scope.
+
+    Leases: only an address (`IA_NA`; never a delegated prefix and never a temporary address) that has a hostname. A client (a
+    DUID) that holds several addresses under one name is ONE candidate, its lowest address. A client that also holds a reservation
+    under that name is the reservation's candidate alone (its first address): a reservation of a DUID or of a hardware address
+    that Kea captured links the two. Reservations: only an address (never a prefix), the first one a reservation lists."""
+    wanted = {int(v) for v in wanted}
+    res_entries, res_links = [], {}
+    for row in reservations or []:
+        sid = row.get("subnet_id")
+        pair = pair_of_subnet6(sid, subnet6_map) if sid is not None else None
+        if pair is None or pair not in wanted:
+            continue
+        hostname = row.get("hostname") or ""
+        addresses = [a for a in (row.get("addresses") or ()) if ip_family(a) == 6]
+        if not hostname or not addresses:
+            continue
+        entry = {"ip": canonical_ip(addresses[0]), "hostname": hostname, "subnet_id": pair}
+        res_entries.append(entry)
+        ident = (row.get("ident_hex") or "").upper()
+        if ident and row.get("ident_type") in (0, 1):
+            res_links.setdefault((row["ident_type"], ident), set()).add(_lease_name_key(hostname))
+    groups = {}
+    for row in leases or []:
+        if row.get("lease_type") != "IA_NA" or not row.get("hostname") or ip_family(row.get("address")) != 6:
+            continue
+        pair = pair_of_subnet6(row.get("subnet_id"), subnet6_map)
+        if pair is None or pair not in wanted:
+            continue
+        address = ipaddress.IPv6Address(str(row["address"]).strip())
+        duid = (row.get("duid_hex") or "").upper()
+        mac = (row.get("mac_hex") or "").upper()
+        name_key = _lease_name_key(row["hostname"])
+        # a lease with no DUID is its own client
+        client = duid or f"address:{address.compressed}"
+        held = groups.get((client, name_key))
+        if held is None or address < held["address"]:
+            groups[(client, name_key)] = {
+                "address": address,
+                "hostname": row["hostname"],
+                "subnet_id": pair,
+                "duid": duid,
+                "mac": mac,
+                "name_key": name_key,
+            }
+    lease_entries = []
+    for held in groups.values():
+        linked = (held["name_key"] in res_links.get((1, held["duid"]), ()) if held["duid"] else False) or (
+            held["name_key"] in res_links.get((0, held["mac"]), ()) if held["mac"] else False
+        )
+        if linked:
+            continue
+        lease_entries.append(
+            {"ip": held["address"].compressed, "hostname": held["hostname"], "subnet_id": held["subnet_id"]}
+        )
+    lease_entries.sort(key=lambda e: (ipaddress.IPv6Address(e["ip"]), e["hostname"]))
+    return lease_entries, res_entries
+
+
+def _sources6_for_subnets(subnet_ids, sources):
+    """(1.3.0) The IPv6 lease and reservation candidates for a server's scope, read through Jen. A source that could not be read is
+    `_SourceFailed("leases6")` or `_SourceFailed("reservations6")`, never an empty one (a raise from Jen's door includes kea-dhcp6
+    not answering, a part of its store not read, and IPv6 being switched off while the sync ran). A source the server does not
+    use is not read."""
+    leases = reservations = None
+    if "leases" in sources:
+        try:
+            leases = _leases6()
+        except Exception as e:
+            logger.warning(f"DNS Sync: IPv6 lease source failed: {type(e).__name__}")
+            raise _SourceFailed("leases6") from e
+    if "reservations" in sources:
+        try:
+            reservations = _reservations6()
+        except Exception as e:
+            logger.warning(f"DNS Sync: IPv6 reservation source failed: {type(e).__name__}")
+            raise _SourceFailed("reservations6") from e
+    return pick_candidates6(leases, reservations, subnet_ids, _subnet6_map())
+
+
 def _target_subnets_strict(target):
     """The saved subnet scope as a list of ints, or `_ScopeInvalid`. Valid is a JSON list (or a list) whose every element is an
     int that is not a bool, or a string of digits; `[]` is valid and means no subnet. `_target_subnets` tolerates anything and
@@ -661,11 +904,25 @@ def _desired_for_target(target):
     return desired, source_by_name, skipped
 
 
+def _desired6_for_target(target):
+    """(1.3.0) The same as `_desired_for_target` for the AAAA records: (desired `{name: ipv6}`, source_by_name, skipped). Only for a
+    server whose switch is on and while IPv6 is on in Jen (the caller asks). Raises `_ScopeInvalid` and `_SourceFailed` likewise."""
+    subnet_ids = _target_subnets_strict(target)
+    sources = set((target.get("sources") or "").split(",")) & set(_SOURCES)
+    lease_entries, reservation_entries = _sources6_for_subnets(subnet_ids, sources)
+    raw = build_desired(sources - {"ipam"}, lease_entries, reservation_entries, [])
+    desired_with_source, skipped = normalize_desired(raw)
+    desired = {name: ip for name, (ip, _source) in desired_with_source.items()}
+    source_by_name = {name: source for name, (_ip, source) in desired_with_source.items()}
+    return desired, source_by_name, skipped
+
+
 # ── Ledger (ds_records) ─────────────────────────────────────────────────────────
 
 
 def _ledger_for_target(target_id):
-    """`({name: ip}, rows)` for a target's ledger, or None when it could not be read.
+    """`({name: ip}, rows)` for a target's ledger, or None when it could not be read. (1.3.0) The dict is the IPv4 (A) records
+    alone, as before; `rows` holds every row, each with its `family` (4 or 6), and `_ledger6_of(rows)` is the AAAA records.
 
     v1.1.3 - a database failure here used to propagate uncaught: the records list, the Unbound export and a
     Preview answered with a 500, and a sync died mid-plan. It is None, never `({}, [])`: an unreadable ledger is
@@ -675,7 +932,7 @@ def _ledger_for_target(target_id):
     try:
         db = _get_db()
         with db.cursor() as cur:
-            cur.execute("SELECT name, ip, source FROM ds_records WHERE target_id=%s", (target_id,))
+            cur.execute("SELECT name, ip, source, family FROM ds_records WHERE target_id=%s", (target_id,))
             rows = cur.fetchall()
     except Exception as e:
         logger.error(f"DNS Sync: could not read the ledger of target {target_id}: {type(e).__name__}")
@@ -683,7 +940,17 @@ def _ledger_for_target(target_id):
     finally:
         if db:
             db.close()
-    return {r["name"]: r["ip"] for r in rows}, rows
+    return {r["name"]: r["ip"] for r in rows if _row_family(r) == 4}, rows
+
+
+def _row_family(row):
+    """Pure: the family of a ledger row: 6 for an AAAA record, 4 for everything else (a row from before 1.3.0 has none)."""
+    return 6 if row.get("family") == 6 else 4
+
+
+def _ledger6_of(rows):
+    """Pure: `{name: ip}` of the AAAA records in a ledger's rows."""
+    return {r["name"]: r["ip"] for r in rows if _row_family(r) == 6}
 
 
 # ── Remote clients (impure: urllib only, TLS verified by default) ──────────────
@@ -697,6 +964,21 @@ def _ssl_context(url, allow_self_signed):
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     return ctx
+
+
+class _NotJson:
+    """(1.3.0, BU17) What `_http_call` hands back as the parsed body when the server answered with text that is not JSON (a login
+    page, a proxy's error page). It is false, as `None` is, so a caller that reads `parsed or {}` is unchanged; a reader of the
+    server's list tells it from a body that really was `null`."""
+
+    def __bool__(self):
+        return False
+
+    def __repr__(self):
+        return "NOT_JSON"
+
+
+NOT_JSON = _NotJson()
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -731,12 +1013,12 @@ def _http_call(method, url, headers=None, body=None, allow_self_signed=False):
         raise _SyncError(
             f"The DNS server answered with a redirect (HTTP {status}). Jen does not follow a redirect: check the server's address."
         )
-    parsed = None
+    parsed = NOT_JSON
     if raw:
         try:
             parsed = json.loads(raw)
         except ValueError:
-            parsed = None
+            parsed = NOT_JSON
     return status, parsed
 
 
@@ -800,10 +1082,18 @@ def _pihole_fetch_remote(target, sid):
     )
     if status != 200:
         raise _SyncError(f"Pi-hole GET hosts failed (HTTP {status})")
-    lines = (((parsed or {}).get("config") or {}).get("dns") or {}).get("hosts") or []
+    # (1.3.0, BU17) A 200 whose body is not the server's list is a failed read, never an empty server: the planner would read
+    # "none" as "every record Jen wrote is gone from it" and write them all again, or as nothing to keep.
+    lines = None
+    if isinstance(parsed, dict):
+        config = parsed.get("config")
+        dns = config.get("dns") if isinstance(config, dict) else None
+        lines = dns.get("hosts") if isinstance(dns, dict) else None
+    if not isinstance(lines, list):
+        raise _SyncError(_NOT_THE_LIST.format(server="Pi-hole"))
     out = set()
     for line in lines:
-        parsed_line = parse_pihole_hosts_line(line)
+        parsed_line = parse_pihole_hosts_line(line) if isinstance(line, str) else None
         if parsed_line:
             ip, name = parsed_line
             out.add((name, ip))
@@ -860,12 +1150,17 @@ def _adguard_fetch_remote(target):
     )
     if status != 200:
         raise _SyncError(f"AdGuard Home GET rewrite/list failed (HTTP {status})")
+    # (1.3.0, BU17) The list is a JSON list, and an AdGuard Home that holds no rewrite answers `[]` (measured on v1.0.2, 2026-12-19). Text
+    # that is not JSON (a web page: an address with a wrong path or a proxy in front answers 200 with HTML), `null`, an object or anything
+    # else is not its list, and is a failed read, never an empty server.
+    if not isinstance(parsed, list) or not all(isinstance(entry, dict) for entry in parsed):
+        raise _SyncError(_NOT_THE_LIST.format(server="AdGuard Home"))
     suffix = f".{target['domain']}"
     out = _RemotePairs()
-    for entry in parsed or []:
+    for entry in parsed:
         domain = str(entry.get("domain", ""))
         if domain.endswith(suffix):
-            pair = (domain[: -len(suffix)], str(entry.get("answer", "")))
+            pair = (domain[: -len(suffix)], canonical_ip(entry.get("answer", "")))
             out.add(pair)
             if entry.get("enabled") is False:
                 out.disabled.add(pair)
@@ -918,10 +1213,11 @@ def _plan_for_target(target, sid=None, session_error=None):
     `_sync_one_target` aborts when `remote_error` is set."""
     try:
         desired, source_by_name, skipped = _desired_for_target(target)
-    except _SourceFailed:
+    except _SourceFailed as failed:
         # (1.2.0) nothing is planned from a source that could not be read; a sync stops on `remote_error`, a Preview shows it
+        # (1.3.0, BU2) and the sentence names the source
         nothing = {"add": [], "update": [], "remove": [], "present": []}
-        return nothing, {}, {}, {}, [], _SOURCE_FAILED
+        return nothing, {}, {}, {}, [], source_failed_text(str(failed))
     except _ScopeInvalid:
         logger.error(f"DNS Sync: the saved subnet selection of target {target.get('id')} could not be read")
         nothing = {"add": [], "update": [], "remove": [], "present": []}
@@ -939,7 +1235,21 @@ def _plan_for_target(target, sid=None, session_error=None):
             skipped,
             "The sync ledger could not be read; the details are in Jen's log.",
         )
-    ledger, _rows = ledger_read
+    ledger, rows = ledger_read
+    # (1.3.0) the AAAA half: planned only for a server whose switch is on (while IPv6 is on in Jen) or that still holds AAAA records
+    # of Jen's to remove. A server with neither never asks Jen about IPv6 at all.
+    ledger6 = _ledger6_of(rows)
+    v6 = None
+    if target.get("publish_ipv6") or ledger6:
+        try:
+            v6 = _desired6_plan_inputs(target, ledger6)
+        except _SourceFailed as failed:
+            nothing = {"add": [], "update": [], "remove": [], "present": []}
+            return nothing, {}, {}, {}, [], source_failed_text(str(failed))
+        except _ScopeInvalid:
+            logger.error(f"DNS Sync: the saved subnet selection of target {target.get('id')} could not be read")
+            nothing = {"add": [], "update": [], "remove": [], "present": []}
+            return nothing, {}, {}, {}, [], _SCOPE_INVALID
     remote, remote_error = set(), session_error
     if session_error is None:
         try:
@@ -949,7 +1259,32 @@ def _plan_for_target(target, sid=None, session_error=None):
     plan = plan_sync(desired, ledger, remote)
     # v1.1.5 (BF10) - for Preview only: which of the pairs left alone the server holds switched off. Nothing is applied from it.
     plan["disabled"] = sorted(pair for pair in plan["present"] if pair in getattr(remote, "disabled", ()))
+    if v6 is not None:
+        plan["ipv6_note"] = v6["note"]
+        if v6["planned"]:
+            remote6 = {pair for pair in remote if ip_family(pair[1]) == 6}
+            plan6 = plan_sync(v6["desired"], ledger6, remote6)
+            plan6["disabled"] = sorted(pair for pair in plan6["present"] if pair in getattr(remote, "disabled", ()))
+            plan6.update(
+                desired=v6["desired"], source_by_name=v6["source_by_name"], ledger=ledger6, skipped=v6["skipped"]
+            )
+            plan["v6"] = plan6
     return plan, desired, source_by_name, ledger, skipped, remote_error
+
+
+def _desired6_plan_inputs(target, ledger6):
+    """(1.3.0) What the AAAA half of a plan needs: `{"planned": bool, "desired", "source_by_name", "skipped", "note"}`.
+
+    The switch on and IPv6 on in Jen: the IPv6 sources are read and the AAAA records wanted are planned. The switch on and IPv6 off in
+    Jen: nothing is read and nothing is planned, so the AAAA records Jen wrote stay as they are (and the note says so). The switch off:
+    nothing is wanted, so the AAAA records Jen wrote are removed (as turning a source off removes its A records), which needs no read
+    of IPv6 at all. Raises `_SourceFailed` and `_ScopeInvalid` as `_desired_for_target` does."""
+    if target.get("publish_ipv6"):
+        if not _ipv6_enabled():
+            return {"planned": False, "desired": {}, "source_by_name": {}, "skipped": [], "note": _IPV6_OFF_NOTE}
+        desired, source_by_name, skipped = _desired6_for_target(target)
+        return {"planned": True, "desired": desired, "source_by_name": source_by_name, "skipped": skipped, "note": ""}
+    return {"planned": bool(ledger6), "desired": {}, "source_by_name": {}, "skipped": [], "note": ""}
 
 
 # One lock per target: the debounced sync and the 15-minute reconcile both call
@@ -1004,24 +1339,44 @@ def _sync_locked(target_id):
                 lambda name, ip: _apply_add(target, sid, name, ip),
                 lambda name, ip: _apply_remove(target, sid, name, ip),
             )
+            upserts6, removes6 = [], []
+            if plan.get("v6"):
+                plan6 = plan["v6"]
+                upserts6, removes6, errors6 = apply_plan(
+                    plan6,
+                    plan6["ledger"],
+                    plan6["source_by_name"],
+                    lambda name, ip: _apply_add(target, sid, name, ip),
+                    lambda name, ip: _apply_remove(target, sid, name, ip),
+                )
+                errors = errors + errors6
     except _SyncError as e:
         _record_sync_result(target_id, str(e))
         _maybe_alert(target, str(e))
         return
 
-    _update_ledger(target_id, upserts, removes)
+    try:
+        _update_ledger(target_id, upserts, removes, upserts6, removes6)
+    except _LedgerWriteFailed:
+        # (1.3.0) the records are on the server and the ledger does not say so: a failed sync, with its sentence
+        _record_sync_result(target_id, "; ".join([_LEDGER_WRITE_FAILED, *errors[:4]]))
+        _maybe_alert(target, _LEDGER_WRITE_FAILED)
+        return
 
     _record_sync_result(target_id, "; ".join(errors[:5]))
     if errors:
         _maybe_alert(target, "; ".join(errors[:3]))
 
 
-def _update_ledger(target_id, applied_upsert, applied_remove):
+def _update_ledger(target_id, applied_upsert, applied_remove, applied_upsert6=(), applied_remove6=()):
     """`applied_upsert`: [(name, ip, source)] that the remote call
     genuinely succeeded for; `applied_remove`: [name] likewise. Only
     ever reflects what was actually delivered — a failed API call
-    leaves the ledger untouched so the next sync retries it."""
-    if not (applied_upsert or applied_remove):
+    leaves the ledger untouched so the next sync retries it.
+    (1.3.0) The `...6` lists are the same for the AAAA records, written in the
+    same transaction. A write that fails raises `_LedgerWriteFailed` (it used to
+    be logged and swallowed): the caller turns it into a failed sync."""
+    if not (applied_upsert or applied_remove or applied_upsert6 or applied_remove6):
         return
     db = None
     try:
@@ -1029,17 +1384,24 @@ def _update_ledger(target_id, applied_upsert, applied_remove):
         with db.cursor() as cur:
             # removals first: an UPDATE is a removal of the old record followed by an add of the
             # new one, so the same name is in both lists and the row must end up holding the new IP
-            for name in applied_remove:
-                cur.execute("DELETE FROM ds_records WHERE target_id=%s AND name=%s", (target_id, name))
-            for name, ip, source in applied_upsert:
-                cur.execute(
-                    "INSERT INTO ds_records (target_id, name, ip, source) VALUES (%s, %s, %s, %s) "
-                    "ON DUPLICATE KEY UPDATE ip=VALUES(ip), source=VALUES(source)",
-                    (target_id, name, ip, source),
-                )
+            for family, removed, upserted in (
+                (4, applied_remove, applied_upsert),
+                (6, applied_remove6, applied_upsert6),
+            ):
+                for name in removed:
+                    cur.execute(
+                        "DELETE FROM ds_records WHERE target_id=%s AND name=%s AND family=%s", (target_id, name, family)
+                    )
+                for name, ip, source in upserted:
+                    cur.execute(
+                        "INSERT INTO ds_records (target_id, name, ip, source, family) VALUES (%s, %s, %s, %s, %s) "
+                        "ON DUPLICATE KEY UPDATE ip=VALUES(ip), source=VALUES(source)",
+                        (target_id, name, ip, source, family),
+                    )
         db.commit()
     except Exception as e:
-        logger.error(f"DNS Sync: ledger update failed: {e}")
+        logger.error(f"DNS Sync: ledger update failed: {type(e).__name__}: {e}")
+        raise _LedgerWriteFailed from e
     finally:
         if db:
             db.close()
@@ -1202,7 +1564,9 @@ def subject_names(subject):
 
 
 def subject_addresses(subject):
-    """Pure: the IPv4 addresses this client holds - the one the page was opened on, its leases and its reservations."""
+    """Pure: the addresses this client holds - the IPv4 one the page was opened on, its leases and its reservations; (1.3.0) and its
+    IPv6 addresses (current addresses of its leases and the addresses of its reservations), in the compressed form the ledger holds.
+    The subject has none of the IPv6 kind while IPv6 is off in Jen."""
     seen = []
     candidates = [getattr(subject, "ip", "")]
     candidates += [r.get("ip") for r in (getattr(subject, "leases4", None) or []) if isinstance(r, dict)]
@@ -1214,7 +1578,24 @@ def subject_addresses(subject):
             continue
         if addr not in seen:
             seen.append(addr)
-    return seen[:6]
+    seen = seen[:6]
+    candidates6 = [
+        r.get("address")
+        for r in (getattr(subject, "leases6", None) or [])
+        if isinstance(r, dict) and r.get("type_name") == "IA_NA"
+    ]
+    for host in getattr(subject, "reservations6", None) or []:
+        if isinstance(host, dict):
+            candidates6 += [r.get("address") for r in (host.get("reservations") or []) if isinstance(r, dict)]
+    seen6 = []
+    for raw in candidates6:
+        try:
+            addr = ipaddress.IPv6Address(str(raw).strip()).compressed
+        except ValueError:
+            continue
+        if addr not in seen6:
+            seen6.append(addr)
+    return seen + seen6[:6]
 
 
 def investigation_card(records, names, addresses):
@@ -1289,8 +1670,11 @@ def _investigate(subject, accessible_subnet_ids, all_subnets):
     if not candidates:
         return None
     subnet_map = _subnet_map()
+    subnet6_map = _subnet6_map() if any(":" in r["ip"] for r in candidates) else None
     records = [
-        r for r in candidates if target_visible(_target_subnets(r), can) and can(_derive_subnet_id(r["ip"], subnet_map))
+        r
+        for r in candidates
+        if target_visible(_target_subnets(r), can) and can(_derive_subnet_id(r["ip"], subnet_map, subnet6_map))
     ]
     card = investigation_card(records, names, addresses)
     if card is not None:
@@ -1308,7 +1692,7 @@ def _target_rows():
         with db.cursor() as cur:
             cur.execute(
                 "SELECT id, name, kind, url, domain, sources, subnet_ids, allow_self_signed, enabled, "
-                "previewed_at, last_sync_at, last_error, created_by FROM ds_targets ORDER BY name"
+                "previewed_at, last_sync_at, last_error, created_by, publish_ipv6 FROM ds_targets ORDER BY name"
             )
             rows = cur.fetchall()
     except Exception as e:
@@ -1348,7 +1732,8 @@ def _visible_records(target_id):
     if ledger_read is None:
         return None
     _ledger, rows = ledger_read
-    return [r for r in rows if _can(_derive_subnet_id(r["ip"], subnet_map))]
+    subnet6_map = _subnet6_map() if any(_row_family(r) == 6 for r in rows) else None
+    return [r for r in rows if _can(_derive_subnet_id(r["ip"], subnet_map, subnet6_map))]
 
 
 def _visible_record_counts(target_ids, subnet_map):
@@ -1367,8 +1752,10 @@ def _visible_record_counts(target_ids, subnet_map):
                 f"SELECT target_id, ip FROM ds_records WHERE target_id IN ({in_placeholders(target_ids)})",  # nosec B608 - only `%s` placeholders are interpolated; every value is bound
                 tuple(target_ids),
             )
-            for row in cur.fetchall():
-                if _can(_derive_subnet_id(row["ip"], subnet_map)):
+            fetched = cur.fetchall()
+            subnet6_map = _subnet6_map() if any(":" in row["ip"] for row in fetched) else None
+            for row in fetched:
+                if _can(_derive_subnet_id(row["ip"], subnet_map, subnet6_map)):
                     counts[row["target_id"]] = counts.get(row["target_id"], 0) + 1
     except Exception as e:
         logger.error(f"DNS Sync: record count read failed: {e}")
@@ -1417,6 +1804,8 @@ def index():
         accessible_subnets=accessible_subnets,
         is_admin=admin,
         can_create=admin and _all_subnets_user(),
+        ipv6_on=_ipv6_is_on(),
+        ipv6_off_note=_IPV6_OFF_NOTE,
     )
 
 
@@ -1453,6 +1842,8 @@ def add_target():
         flash("Pick at least one source.", "error")
         return redirect(url_for("dns_sync.index"))
     allow_self_signed = 1 if request.form.get("allow_self_signed") else 0
+    # (1.3.0) the AAAA switch is on only if IPv6 is on in Jen: a form posted while it is off cannot turn it on
+    publish_ipv6 = 1 if request.form.get("publish_ipv6") and _ipv6_is_on() else 0
     credential_raw = request.form.get("credential", "")
 
     accessible = list(_accessible_subnets())
@@ -1478,7 +1869,7 @@ def add_target():
         with db.cursor() as cur:
             cur.execute(
                 "INSERT INTO ds_targets (name, kind, url, credential, domain, sources, subnet_ids, "
-                "allow_self_signed, enabled, created_by) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 0, %s)",
+                "allow_self_signed, publish_ipv6, enabled, created_by) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 0, %s)",
                 (
                     name,
                     kind,
@@ -1488,6 +1879,7 @@ def add_target():
                     ",".join(sorted(selected_sources)),
                     json.dumps(subnet_ids),
                     allow_self_signed,
+                    publish_ipv6,
                     current_user.username,
                 ),
             )
@@ -1539,20 +1931,36 @@ def preview_target(target_id):
             db.close()
 
     disabled = plan.get("disabled", [])
-    return jsonify(
-        {
-            "add": plan["add"],
-            "update": plan["update"],
-            "remove": plan["remove"],
-            # v1.1.5 (BF5) - each removal with the address of the record that goes: Jen's OWN record, from its ledger. Beside
-            # "already on the server, left alone: nas -> 10.0.0.6" a bare "Remove: nas" read as the removal of that record.
-            "removals": [[name, ledger.get(name) or ""] for name in plan["remove"]],
-            "present": [pair for pair in plan["present"] if pair not in disabled],
-            "disabled": disabled,
-            "skipped": [{"ip": ip, "raw": raw, "reason": reason} for ip, raw, reason in skipped],
-            "remote_error": remote_error,
-        }
-    )
+    answer = {
+        "add": plan["add"],
+        "update": plan["update"],
+        "remove": plan["remove"],
+        # v1.1.5 (BF5) - each removal with the address of the record that goes: Jen's OWN record, from its ledger. Beside
+        # "already on the server, left alone: nas -> 10.0.0.6" a bare "Remove: nas" read as the removal of that record.
+        "removals": [[name, ledger.get(name) or ""] for name in plan["remove"]],
+        "present": [pair for pair in plan["present"] if pair not in disabled],
+        "disabled": disabled,
+        "skipped": [{"ip": ip, "raw": raw, "reason": reason} for ip, raw, reason in skipped],
+        "remote_error": remote_error,
+    }
+    # (1.3.0) the AAAA half, in keys of its own and only for a server that has one (the answer of any other is the 1.2.1 one)
+    if plan.get("ipv6_note"):
+        answer["ipv6_note"] = plan["ipv6_note"]
+    plan6 = plan.get("v6")
+    if plan6:
+        disabled6 = plan6.get("disabled", [])
+        answer.update(
+            {
+                "add6": plan6["add"],
+                "update6": plan6["update"],
+                "remove6": plan6["remove"],
+                "removals6": [[name, plan6["ledger"].get(name) or ""] for name in plan6["remove"]],
+                "present6": [pair for pair in plan6["present"] if pair not in disabled6],
+                "disabled6": disabled6,
+                "skipped6": [{"ip": ip, "raw": raw, "reason": reason} for ip, raw, reason in plan6["skipped"]],
+            }
+        )
+    return jsonify(answer)
 
 
 @bp.route("/targets/<int:target_id>/toggle", methods=["POST"])
@@ -1579,6 +1987,52 @@ def toggle_target(target_id):
         flash("DNS server enabled." if new_enabled else "DNS server paused.", "success")
         if new_enabled:
             _touch_target(target_id)
+    except Exception as e:
+        logger.error(f"DNS Sync: could not update target: {e}")
+        flash("Could not update the DNS server; the details are in Jen's log.", "error")
+    finally:
+        if db:
+            db.close()
+    return redirect(url_for("dns_sync.index"))
+
+
+@bp.route("/targets/<int:target_id>/ipv6", methods=["POST"])
+@login_required
+@require_write(_VIEWER_MESSAGE, "dns_sync.index")
+def toggle_ipv6(target_id):
+    """(1.3.0) Turn "Publish IPv6 (AAAA) records" on or off for one DNS server. Judged exactly as the enable switch is (the server must
+    be one the caller may see and manage). On needs IPv6 on in Jen. Turning it on clears the preview: the next sync would write
+    records the operator has not seen, so the server is previewed again before it syncs. Off needs nothing: the AAAA records Jen wrote
+    are removed at the next sync."""
+    row = _reachable_target(target_id)
+    if row is None:
+        flash("DNS server not found.", "error")
+        return redirect(url_for("dns_sync.index"))
+    if not target_manageable(_target_subnets(row), _can):
+        flash("That DNS server covers subnets you cannot access, so you cannot change it.", "error")
+        return redirect(url_for("dns_sync.index"))
+    turning_on = not row.get("publish_ipv6")
+    if turning_on and not _ipv6_is_on():
+        flash("IPv6 is off in Jen, so AAAA records cannot be turned on.", "error")
+        return redirect(url_for("dns_sync.index"))
+    db = None
+    try:
+        db = _get_db()
+        with db.cursor() as cur:
+            if turning_on:
+                cur.execute("UPDATE ds_targets SET publish_ipv6=1, previewed_at=NULL WHERE id=%s", (target_id,))
+            else:
+                cur.execute("UPDATE ds_targets SET publish_ipv6=0 WHERE id=%s", (target_id,))
+        db.commit()
+        if turning_on:
+            flash("AAAA records are on for this DNS server. Run Preview before it syncs again.", "success")
+        else:
+            flash(
+                "AAAA records are off for this DNS server. The ones Jen wrote are removed at the next sync.", "success"
+            )
+            if row["enabled"] and row["previewed_at"]:
+                _touch_target(target_id)
+        _audit("DNSSYNC_IPV6", row["name"], f"publish_ipv6={1 if turning_on else 0}")
     except Exception as e:
         logger.error(f"DNS Sync: could not update target: {e}")
         flash("Could not update the DNS server; the details are in Jen's log.", "error")
@@ -1625,6 +2079,9 @@ def target_records(target_id):
     if visible is None:
         return jsonify({"error": "the records could not be read"}), 503
     rows = [{"name": r["name"], "ip": r["ip"], "source": r["source"]} for r in visible]
+    for row, r in zip(rows, visible, strict=True):
+        if _row_family(r) == 6:
+            row["type"] = "AAAA"  # (1.3.0) an A record has no `type` key, as in 1.2.1
     return jsonify({"rows": rows})
 
 
@@ -1639,8 +2096,9 @@ def export_unbound(target_id):
     visible = _visible_records(target_id)
     if visible is None:
         return Response("The records could not be read.", status=503, mimetype="text/plain")
-    records = {r["name"]: r["ip"] for r in visible}
-    body = unbound_export(records, target["domain"])
+    records = {r["name"]: r["ip"] for r in visible if _row_family(r) == 4}
+    records6 = {r["name"]: r["ip"] for r in visible if _row_family(r) == 6}
+    body = unbound_export(records, target["domain"], records6)
     return Response(
         body,
         mimetype="text/plain",

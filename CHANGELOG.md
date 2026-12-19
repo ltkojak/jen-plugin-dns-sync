@@ -1,5 +1,37 @@
 # Local DNS Sync Plugin — Changelog
 
+## [1.3.0] - 2026-12-19
+
+DNS Sync can now write AAAA records for IPv6 addresses, one switch per DNS server and off until you turn it on. It also says which source a stopped sync could not read, refuses to take a 200 answer that is not a server's list for an empty server, and reports a ledger write that failed instead of logging it. With the switch off, DNS Sync sends a server the same requests 1.2.1 did. This version needs Jen 7.4.0 (`requires_jen`), `plugin_api` (3) and `kea_stores` are unchanged, and there are five new migrations (3 to 7), each one plain statement.
+
+### Added: AAAA records, a switch per DNS server (off)
+
+Each DNS server has "Publish IPv6 (AAAA) records", shown only while IPv6 is on in Jen, on the add form and as a button on each row. With it on, a DNS server gets an AAAA record for each current IPv6 lease that has a hostname (an address of type `IA_NA`; a delegated prefix and a temporary address never do) and for the first address of each IPv6 reservation that has one (a reserved prefix never does), under the same name rules, the same sources and the same precedence of a reservation over a lease as its A records. The scope is the one the DNS server already has: an IPv6 record is in it when its IPv6 subnet is paired with one of the IPv4 subnets the server lists, and an IPv6 subnet with no pair is in no server's scope. Where a client holds several IPv6 addresses under one name, its reservation's first address wins, else the lease with the lowest address. A name can have one A and one AAAA record.
+
+The ledger gains `family` (4 or 6; every row so far is 4) and its `ip` column is widened to 45 characters, and one row is kept per DNS server, name and family. Removal still comes only from the ledger, family by family: an AAAA record Jen did not write is never changed or removed, and one already on the server for a name and address Jen wants is left alone and is not taken into the ledger. Addresses are stored and compared compressed and in lower case. Turning the switch off removes the AAAA records Jen wrote at the next sync, as turning a source off removes its A records. Turning it on clears the DNS server's preview, so it is previewed again before it syncs: the Preview shows the AAAA records in sections of their own. A failed read of Kea's IPv6 leases or reservations stops the sync exactly as a failed IPv4 read does, and removes nothing.
+
+While IPv6 is off in Jen, the IPv6 sources are not read and the AAAA records already written are left as they are; the DNS server's row says "IPv6 is off in Jen; AAAA records are left as they are." The records list shows the type of an AAAA record, a subnet-restricted account sees an AAAA record only when its IPv6 subnet is paired with a subnet it can see, the Unbound export has `IN AAAA` lines, and the Investigation card matches a client's IPv6 addresses.
+
+On Pi-hole an AAAA record is a `dns.hosts` line with an IPv6 address; this was built from documentation and never run against a real Pi-hole. On AdGuard Home it is a rewrite with an IPv6 answer, measured against a real AdGuard Home v1.0.2.
+
+### Fixed: a stopped sync says which source it could not read (BU2)
+
+The sentence on a DNS server's row, and in its alert, was one text for Kea's leases, Kea's reservations and IPAM's entries. It now names the one that failed: "Jen could not read Kea's leases, so nothing was changed; the details are in Jen's log." (and Kea's reservations, IPAM's entries, Kea's IPv6 leases, Kea's IPv6 reservations).
+
+### Fixed: a 200 that is not the server's list is a failed read (BU17)
+
+Pi-hole and AdGuard Home were read as "no records" when they answered 200 with something that was not their list: a login page from an address with a wrong path or a proxy in front, an empty body, an object, `null`. The sync then added every record again and could not tell which ones were gone. Now the sync stops, removes and adds nothing, and the row says "answered, but not with its list of local DNS records, so nothing was changed". A real AdGuard Home with no rewrite answers `[]` (measured), and a Pi-hole with no record answers an empty list (from its documentation, never run against a real Pi-hole); those are still an empty server.
+
+### Fixed: a ledger write that fails is a failed sync
+
+A write to the ledger that the database refused was logged and forgotten, which left a record on the server that the ledger did not hold (and so, by the ledger rule, one Jen would never remove). It is now a failed sync with its own sentence ("The sync ledger could not be written, ..."), recorded on the row and sent as the sync-failed alert.
+
+### Migrations
+
+3 `ALTER TABLE ds_records ADD COLUMN family TINYINT NOT NULL DEFAULT 4`; 4 `ALTER TABLE ds_records MODIFY COLUMN ip VARCHAR(45) NOT NULL`; 5 `ALTER TABLE ds_records ADD UNIQUE KEY ux_target_name_family (target_id, name, family)`; 6 `ALTER TABLE ds_records DROP INDEX ux_target_name`; 7 `ALTER TABLE ds_targets ADD COLUMN publish_ipv6 TINYINT(1) NOT NULL DEFAULT 0`. They are in this order so that no row that was valid is refused at any point, and each is safe to run again and after an interruption between any two.
+
+This version needs Jen 7.4.0.
+
 ## [1.2.1] - 2026-12-06
 
 DNS Sync no longer follows a redirect from a DNS server, and a sync stops, instead of removing records, when IPAM's entries or the server's saved subnet selection could not be read. What a sync adds, updates and removes when everything reads is unchanged. `requires_jen` (7.3.0) and `plugin_api` (3) are unchanged, and there is no migration.

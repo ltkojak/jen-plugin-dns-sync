@@ -148,6 +148,764 @@ class _Form(dict):
         return [] if v is None else [v] if isinstance(v, str) else list(v)
 
 
+def ipv6_checks():
+    """(1.3.0) AAAA records, BU2 (which source failed), BU17 (a 200 that is not the server's list), the ledger write that is no longer swallowed."""
+    from datetime import datetime as _dt
+
+    NOTHING = {"add": [], "update": [], "remove": [], "present": []}
+
+    # ── pure: families, the stored form, the Pi-hole line, the Unbound export ────
+    p = load_plugin()
+    check(p.ip_family("10.0.0.5") == 4 and p.ip_family("fd00::5") == 6, "ip_family: 4 for IPv4, 6 for IPv6")
+    check(
+        p.ip_family("nas.lan") is None and p.ip_family("") is None and p.ip_family("1.2.3") is None,
+        "ip_family: a CNAME answer, an empty text and a short address are None",
+    )
+    check(
+        p.canonical_ip("2001:DB8:0:0::1") == "2001:db8::1" and p.canonical_ip(" FD00:0:0:0:0:0:0:5 ") == "fd00::5",
+        "canonical_ip: an IPv6 address is the compressed lower-case form, with the spaces gone",
+    )
+    check(
+        p.canonical_ip("10.0.0.5") == "10.0.0.5" and p.canonical_ip("nas.lan") == "nas.lan",
+        "canonical_ip: an IPv4 address and a name are returned as they are",
+    )
+    check(
+        p.parse_pihole_hosts_line("FD00:0:0::5 nas") == ("fd00::5", "nas"),
+        "parse_pihole_hosts_line (1.3.0): an IPv6 line is read, in the compressed form",
+    )
+    check(
+        p.parse_pihole_hosts_line("fd00::5 nas") == ("fd00::5", "nas")
+        and p.parse_pihole_hosts_line("fd00::zz nas") is None
+        and p.parse_pihole_hosts_line("10.0.0.5 nas") == ("10.0.0.5", "nas"),
+        "parse_pihole_hosts_line (1.3.0): a bad IPv6 address is refused, an IPv4 line is as it was",
+    )
+    check(
+        p.pihole_hosts_value_path("fd00::5", "nas") == "fd00%3A%3A5%20nas",
+        f"pihole_hosts_value_path: the colons of an IPv6 address are encoded (got {p.pihole_hosts_value_path('fd00::5', 'nas')})",
+    )
+    both = p.dedupe_names([("fd00::9", "nas"), ("fd00::2", "nas"), ("fd00::10", "x")])
+    check(
+        sorted(both) == sorted([("fd00::9", "nas-2"), ("fd00::2", "nas"), ("fd00::10", "x")]),
+        f"dedupe_names (1.3.0): IPv6 addresses are ordered as numbers, the lowest keeps the bare name (got {both})",
+    )
+    check(
+        p.unbound_export({"nas": "10.0.0.5"}, "lan") == 'local-data: "nas.lan. IN A 10.0.0.5"\n'
+        and p.unbound_export({"nas": "10.0.0.5"}, "lan", {}) == p.unbound_export({"nas": "10.0.0.5"}, "lan"),
+        "unbound_export: no AAAA records, the 1.2.1 file byte for byte",
+    )
+    check(
+        p.unbound_export({"nas": "10.0.0.5", "tv": "10.0.0.6"}, "lan", {"nas": "fd00::5"})
+        == 'local-data: "nas.lan. IN A 10.0.0.5"\nlocal-data: "nas.lan. IN AAAA fd00::5"\nlocal-data: "tv.lan. IN A 10.0.0.6"\n',
+        "unbound_export (1.3.0): a name with both has its A line, then its AAAA line",
+    )
+
+    # ── BU2: the sentence names the source ────────────────────────────────────
+    said = {k: p.source_failed_text(k) for k in ("leases", "reservations", "ipam", "leases6", "reservations6", "x")}
+    check(
+        said["leases"] == "Jen could not read Kea's leases, so nothing was changed; the details are in Jen's log."
+        and said["reservations"].startswith("Jen could not read Kea's reservations,")
+        and said["ipam"].startswith("Jen could not read IPAM's entries,")
+        and said["leases6"].startswith("Jen could not read Kea's IPv6 leases,")
+        and said["reservations6"].startswith("Jen could not read Kea's IPv6 reservations,"),
+        f"source_failed_text (BU2): each source has its own sentence (got {said})",
+    )
+    check(
+        "x" not in said["x"].replace("nothing was changed", "") and len(set(said.values())) == 6,
+        "source_failed_text (BU2): a key that is not a source is named as one of its sources, never printed",
+    )
+
+    # ── the IPv6 subnet and its pair ──────────────────────────────────────────
+    m6 = {
+        1: {"name": "lan6", "cidr": "fd00:1::/64", "paired_subnet4_id": 1},
+        2: {"name": "iot6", "cidr": "fd00:2::/64", "paired_subnet4_id": 2},
+        3: {"name": "alone6", "cidr": "fd00:3::/64", "paired_subnet4_id": None},
+        4: {"name": "wide6", "cidr": "fd00::/16", "paired_subnet4_id": 9},
+    }
+    m4 = {1: {"cidr": "10.0.0.0/24"}, 2: {"cidr": "10.0.1.0/24"}}
+    check(
+        p._derive_subnet_id("fd00:1::5", m4, m6) == 1 and p._derive_subnet_id("fd00:2::5", m4, m6) == 2,
+        "_derive_subnet_id (1.3.0): an IPv6 address is the IPv4 subnet its IPv6 subnet is paired with",
+    )
+    check(
+        p._derive_subnet_id("fd00:3::5", m4, m6) is None and p._derive_subnet_id("2001:db8::1", m4, m6) is None,
+        "_derive_subnet_id (1.3.0): an unpaired IPv6 subnet and an address in none are None (unrestricted accounts only)",
+    )
+    check(
+        p._derive_subnet_id("fd00:9::5", m4, m6) == 9,
+        "_derive_subnet_id (1.3.0): the longest prefix that holds the address decides (a /16 is only the last resort)",
+    )
+    check(
+        p._derive_subnet_id("fd00:1::5", m4) is None
+        and p._derive_subnet_id("10.0.0.7", m4) == 1
+        and p._derive_subnet_id("nonsense", m4, m6) is None,
+        "_derive_subnet_id (1.3.0): no IPv6 map is None, an IPv4 address is as it was, text that is no address is None",
+    )
+    check(
+        p.pair_of_subnet6(1, m6) == 1
+        and p.pair_of_subnet6("2", m6) == 2
+        and p.pair_of_subnet6(3, m6) is None
+        and p.pair_of_subnet6(77, m6) is None
+        and p.pair_of_subnet6("x", m6) is None,
+        "pair_of_subnet6: the pair of a known IPv6 subnet, None for no pair, an unknown subnet and junk",
+    )
+
+    # ── the candidates of the IPv6 sources ────────────────────────────────────
+    def lease(address, host, duid="AA01", subnet=1, kind="IA_NA", mac=""):
+        return {
+            "address": address,
+            "prefix_len": 128,
+            "lease_type": kind,
+            "duid_hex": duid,
+            "iaid": 1,
+            "mac_hex": mac,
+            "hostname": host,
+            "subnet_id": subnet,
+        }
+
+    def reservation(addresses, host, ident="AA01", ident_type=1, subnet=1, prefixes=()):
+        return {
+            "addresses": tuple(addresses),
+            "prefixes": tuple(prefixes),
+            "hostname": host,
+            "ident_hex": ident,
+            "ident_type": ident_type,
+            "subnet_id": subnet,
+        }
+
+    leases_in = [
+        lease("fd00:1::20", "nas"),
+        lease("fd00:1::10", "nas"),  # the same client holds two addresses under one name: the lowest
+        lease("fd00:1::30", "pd", kind="IA_PD"),  # a delegated prefix is never a record
+        lease("fd00:1::31", "temp", kind="IA_TA"),  # a temporary address neither
+        lease("fd00:1::32", ""),  # no hostname
+        lease("fd00:2::5", "iot", duid="BB01", subnet=2),
+        lease("fd00:3::5", "unpaired", duid="CC01", subnet=3),  # its IPv6 subnet has no pair: in no scope
+        lease("fd00:7::5", "unknown", duid="DD01", subnet=7),  # a subnet Jen does not know
+        lease("FD00:1:0:0::40", "Upper", duid="EE01"),
+    ]
+    got_l, got_r = p.pick_candidates6(leases_in, [], {1}, m6)
+    check(
+        got_l
+        == [
+            {"ip": "fd00:1::10", "hostname": "nas", "subnet_id": 1},
+            {"ip": "fd00:1::40", "hostname": "Upper", "subnet_id": 1},
+        ]
+        and got_r == [],
+        f"pick_candidates6: IA_NA leases with a hostname in the scope, one per client and name, the lowest address (got {got_l})",
+    )
+    got_l, _r = p.pick_candidates6(leases_in, [], {1, 2}, m6)
+    check(
+        [e["ip"] for e in got_l] == ["fd00:1::10", "fd00:1::40", "fd00:2::5"] and got_l[-1]["subnet_id"] == 2,
+        f"pick_candidates6: the scope is the PAIRED IPv4 subnets (got {got_l})",
+    )
+    got_l, _r = p.pick_candidates6(leases_in, [], set(), m6)
+    check(got_l == [], "pick_candidates6: an empty scope wants nothing")
+    res_in = [
+        reservation(["fd00:1::100", "fd00:1::101"], "printer", ident="DD99"),
+        reservation([], "prefix-only", ident="DD98", prefixes=["fd00:1:1::/64"]),
+        reservation(["fd00:1::102"], "", ident="DD97"),
+        reservation(["fd00:2::7"], "other-subnet", ident="DD96", subnet=2),
+        reservation(["fd00:3::7"], "unpaired", ident="DD95", subnet=3),
+        reservation(["fd00:1::103"], "global", ident="DD94", subnet=None),
+    ]
+    _l, got_r = p.pick_candidates6([], res_in, {1}, m6)
+    check(
+        got_r == [{"ip": "fd00:1::100", "hostname": "printer", "subnet_id": 1}],
+        f"pick_candidates6: a reservation's FIRST address; no prefix, no hostname, no pair, no scope, no global one (got {got_r})",
+    )
+    linked = [reservation(["fd00:1::200"], "NAS", ident="AA01", ident_type=1)]
+    got_l, got_r = p.pick_candidates6(leases_in, linked, {1}, m6)
+    check(
+        [e["ip"] for e in got_l] == ["fd00:1::40"] and [e["ip"] for e in got_r] == ["fd00:1::200"],
+        f"pick_candidates6: the reservation of a client (its DUID) wins over that client's leases of the name (got {got_l}, {got_r})",
+    )
+    macs = [lease("fd00:1::60", "cam", duid="FF01", mac="AABBCCDDEEFF")]
+    got_l, _r = p.pick_candidates6(
+        macs, [reservation(["fd00:1::61"], "cam", ident="AABBCCDDEEFF", ident_type=0)], {1}, m6
+    )
+    check(got_l == [], "pick_candidates6: a reservation of a hardware address links the lease Kea captured it on")
+    got_l, _r = p.pick_candidates6(
+        macs, [reservation(["fd00:1::61"], "cam", ident="112233445566", ident_type=0)], {1}, m6
+    )
+    check(
+        [e["ip"] for e in got_l] == ["fd00:1::60"],
+        "pick_candidates6: a reservation of another client's hardware address does not hide this client's lease",
+    )
+    got_l, _r = p.pick_candidates6(
+        [lease("fd00:1::70", "twin", duid="AB01"), lease("fd00:1::71", "twin", duid="AB02")], [], {1}, m6
+    )
+    check(
+        len(got_l) == 2,
+        "pick_candidates6: two clients with one name are two candidates (the name rules suffix the second)",
+    )
+
+    # ── the plan of both families ──────────────────────────────────────────────
+    reads = []
+    ipv6_on = {"value": True}
+
+    def make(ledger_rows, remote, v6_lease=None, v6_res=None):
+        z = load_plugin()
+        z._ledger_for_target = lambda tid: (
+            {r["name"]: r["ip"] for r in ledger_rows if r.get("family", 4) == 4},
+            ledger_rows,
+        )
+        z._fetch_remote = lambda target, sid=None: set(remote)
+        z._leases4_of_subnet = lambda sid: []
+        z._reservations4 = list
+        z._ipv6_enabled = lambda: (reads.append("enabled?"), ipv6_on["value"])[1]
+        z._subnet6_map = lambda: m6
+        z._leases6 = (lambda: (reads.append("leases6"), v6_lease or [])[1]) if not callable(v6_lease) else v6_lease
+        z._reservations6 = (
+            (lambda: (reads.append("reservations6"), v6_res or [])[1]) if not callable(v6_res) else v6_res
+        )
+        return z
+
+    target = {
+        "id": 4,
+        "name": "dns",
+        "kind": "adguard",
+        "subnet_ids": "[1]",
+        "sources": "leases,reservations",
+        "domain": "lan",
+    }
+    nothing_on_server = []
+    world = [lease("fd00:1::10", "nas"), lease("fd00:1::50", "cam", duid="CA01")]
+    z = make([], nothing_on_server, world, [reservation(["fd00:1::100"], "printer", ident="DD99")])
+    reads.clear()
+    plan, desired, _src, ledger, _sk, why = z._plan_for_target(dict(target))
+    check(
+        reads == [] and plan == dict(NOTHING, disabled=[]) and why is None,
+        f"_plan_for_target: the switch off and no AAAA record in the ledger never asks Jen about IPv6 (got {reads}, {plan})",
+    )
+    reads.clear()
+    plan, *_rest, why = z._plan_for_target(dict(target, publish_ipv6=1))
+    p6 = plan.get("v6")
+    check(
+        p6 is not None
+        and sorted(p6["add"]) == [("cam", "fd00:1::50"), ("nas", "fd00:1::10"), ("printer", "fd00:1::100")]
+        and p6["remove"] == []
+        and plan["add"] == []
+        and why is None,
+        f"_plan_for_target (1.3.0): the switch on adds the AAAA records, and the A plan is unchanged (got {plan})",
+    )
+    check(
+        "enabled?" in reads and "leases6" in reads and "reservations6" in reads,
+        f"_plan_for_target (1.3.0): the IPv6 sources are read when the switch is on (got {reads})",
+    )
+    both_world = make([], [("nas", "fd00:1::10")], world, [])
+    plan, *_x = both_world._plan_for_target(dict(target, publish_ipv6=1, sources="leases"))
+    check(
+        plan["v6"]["add"] == [("cam", "fd00:1::50")] and plan["v6"]["present"] == [("nas", "fd00:1::10")],
+        f"_plan_for_target (1.3.0): an AAAA record somebody made is present, never added (got {plan['v6']})",
+    )
+    # a name with an A record and an AAAA record: two ledger rows, the planner of each family sees its own
+    rows = [
+        {"name": "nas", "ip": "10.0.0.5", "source": "lease", "family": 4},
+        {"name": "nas", "ip": "fd00:1::10", "source": "lease", "family": 6},
+        {"name": "gone", "ip": "fd00:1::11", "source": "lease", "family": 6},
+    ]
+    z = make(
+        rows, [("nas", "10.0.0.5"), ("nas", "fd00:1::10"), ("gone", "fd00:1::11"), ("foreign", "fd00:1::99")], world, []
+    )
+    z._leases4_of_subnet = lambda sid: [{"ip": "10.0.0.5", "hostname": "nas", "subnet_id": 1}]
+    plan, *_x = z._plan_for_target(dict(target, publish_ipv6=1, sources="leases"))
+    check(
+        plan["add"] == [] and plan["update"] == [] and plan["remove"] == [] and plan["present"] == [],
+        f"_plan_for_target (1.3.0): an A record and an AAAA record of one name do not disturb each other (got {plan})",
+    )
+    check(
+        plan["v6"]["remove"] == ["gone"] and plan["v6"]["add"] == [("cam", "fd00:1::50")],
+        f"_plan_for_target (1.3.0): a lease gone removes only its own AAAA record, the foreign one is never in the list (got {plan['v6']})",
+    )
+    check(
+        ("foreign", "fd00:1::99") not in [(n, ip) for n, ip in plan["v6"]["add"] + plan["v6"]["update"]]
+        and "foreign" not in plan["v6"]["remove"],
+        "_plan_for_target (1.3.0): THE INVARIANT for AAAA - a foreign AAAA record is never changed or removed",
+    )
+    # IPv6 off in Jen with the switch on: not read, not planned, the records stay, and the note says so
+    ipv6_on["value"] = False
+    reads.clear()
+    plan, *_x, why = z._plan_for_target(dict(target, publish_ipv6=1, sources="leases"))
+    check(
+        reads == ["enabled?"]
+        and "v6" not in plan
+        and plan["ipv6_note"] == "IPv6 is off in Jen; AAAA records are left as they are."
+        and why is None,
+        f"_plan_for_target (1.3.0): IPv6 off in Jen with the switch on reads no IPv6 source, plans no AAAA change, and says so (got {reads}, {plan})",
+    )
+    # the switch off with AAAA records of Jen's: they are removed, which reads nothing of IPv6 (and works with IPv6 off in Jen)
+    reads.clear()
+    plan, *_x = z._plan_for_target(dict(target, publish_ipv6=0, sources="leases"))
+    check(
+        reads == [] and plan["v6"]["remove"] == ["nas", "gone"] and plan["v6"]["add"] == [] and "ipv6_note" in plan,
+        f"_plan_for_target (1.3.0): the switch off removes the AAAA records Jen wrote and reads no IPv6 source (got {reads}, {plan.get('v6')})",
+    )
+    ipv6_on["value"] = True
+
+    # each failed source stops the plan, says which, and removes nothing
+    def boom(*_args):
+        raise RuntimeError("kea-dhcp6 away")
+
+    for label, v6_lease, v6_res, key in (
+        ("the IPv6 leases", boom, [], "leases6"),
+        ("the IPv6 reservations", [], boom, "reservations6"),
+    ):
+        z = make(rows, [("nas", "fd00:1::10")], v6_lease, v6_res)
+        plan, desired, _s, led, _sk, why = z._plan_for_target(dict(target, publish_ipv6=1))
+        check(
+            plan == NOTHING and desired == {} and led == {} and why == z.source_failed_text(key),
+            f"_plan_for_target (BU2, 1.3.0): {label} that could not be read plan nothing, remove nothing and name the source (got {plan}, {why!r})",
+        )
+    z = make(rows, [], boom, [])
+    plan, *_x, why = z._plan_for_target(dict(target, publish_ipv6=0))
+    check(
+        plan["v6"]["remove"] == ["nas", "gone"] and why is None,
+        "_plan_for_target (1.3.0): with the switch off a source that cannot be read is not asked, so it cannot stop a removal",
+    )
+    z = make(rows, [])
+    z._leases4_of_subnet = boom
+    plan, desired, _s, led, _sk, why = z._plan_for_target(dict(target, sources="leases"))
+    check(
+        why == z.source_failed_text("leases") and plan == NOTHING,
+        f"_plan_for_target (BU2): the IPv4 lease source names itself (got {why!r})",
+    )
+    z = make(rows, [])
+    z._reservations4 = boom
+    why = z._plan_for_target(dict(target, sources="reservations"))[5]
+    check(
+        why == z.source_failed_text("reservations"),
+        f"_plan_for_target (BU2): the IPv4 reservation source names itself (got {why!r})",
+    )
+
+    # ── the sync applies both families and writes one ledger transaction ─────────
+    def run_sync(target_row, rows_, remote, world_leases, world_res, ledger_writer=None):
+        z = make(rows_, remote, world_leases, world_res)
+        z._leases4_of_subnet = lambda sid: []
+        events = {"add": [], "remove": [], "ledger": [], "result": [], "alert": []}
+
+        class _Db:
+            def __init__(self, row=None):
+                self.row = row
+
+            def cursor(self):
+                return self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, params=()):
+                pass
+
+            def fetchone(self):
+                return self.row
+
+            def close(self):
+                pass
+
+        z._get_db = lambda: _Db(dict(target_row, enabled=1, previewed_at=_dt(2026, 12, 20)))
+
+        class _No:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *a):
+                return False
+
+        z._remote_session = lambda t: _No()
+        z._apply_add = lambda t, sid, name, ip: events["add"].append((name, ip))
+        z._apply_remove = lambda t, sid, name, ip: events["remove"].append((name, ip))
+        z._update_ledger = ledger_writer or (lambda *a: events["ledger"].append(a))
+        z._record_sync_result = lambda tid, err: events["result"].append(err)
+        z._maybe_alert = lambda t, err: events["alert"].append(err)
+        z._sync_locked(target_row["id"])
+        return events
+
+    ev = run_sync(
+        dict(target, publish_ipv6=1, sources="leases"),
+        [{"name": "gone", "ip": "fd00:1::11", "source": "lease", "family": 6}],
+        [("gone", "fd00:1::11")],
+        world,
+        [],
+    )
+    check(
+        sorted(ev["add"]) == [("cam", "fd00:1::50"), ("nas", "fd00:1::10")]
+        and ev["remove"] == [("gone", "fd00:1::11")]
+        and ev["result"] == [""],
+        f"_sync_locked (1.3.0): the AAAA records are added and the one whose lease went is removed (got {ev})",
+    )
+    up4, rem4, up6, rem6 = ev["ledger"][0][1:]
+    check(
+        up4 == []
+        and rem4 == []
+        and sorted(up6) == [("cam", "fd00:1::50", "lease"), ("nas", "fd00:1::10", "lease")]
+        and rem6 == ["gone"],
+        f"_sync_locked (1.3.0): the ledger is told which of them are AAAA (got {ev['ledger']})",
+    )
+    ev = run_sync(
+        dict(target, publish_ipv6=0, sources="leases"),
+        [],
+        [],
+        world,
+        [],
+    )
+    check(
+        ev["add"] == [] and ev["remove"] == [] and not any(ev["ledger"][0][1:]) and ev["result"] == [""],
+        f"_sync_locked (1.3.0): the switch off with no AAAA record is a sync that does nothing for IPv6 (got {ev})",
+    )
+
+    # ── the ledger write that is no longer swallowed ────────────────────────────
+    class _Fail(Exception):
+        pass
+
+    class _FailDb:
+        def __init__(self):
+            self.rolled = False
+            self.committed = False
+
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=()):
+            if sql.startswith("INSERT"):
+                raise _Fail("Data too long for column 'ip'")
+
+        def commit(self):
+            self.committed = True
+
+        def close(self):
+            pass
+
+    z = load_plugin()
+    z._get_db = lambda: _FailDb()
+    try:
+        z._update_ledger(4, [("nas", "10.0.0.5", "lease")], [])
+        got = "no error"
+    except z._LedgerWriteFailed:
+        got = "raised"
+    check(
+        got == "raised",
+        f"_update_ledger (1.3.0): a write that fails raises _LedgerWriteFailed, it is no longer logged and forgotten (got {got})",
+    )
+
+    zz = make([], [], [], [])
+    zz._leases4_of_subnet = lambda sid: [{"ip": "10.0.0.5", "hostname": "nas", "subnet_id": 1}]
+    events = {"result": [], "alert": []}
+
+    class _Db2:
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, *a):
+            pass
+
+        def fetchone(self):
+            return dict(target, enabled=1, previewed_at=_dt(2026, 12, 20), sources="leases")
+
+        def close(self):
+            pass
+
+    class _No2:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *a):
+            return False
+
+    zz._get_db = lambda: _Db2()
+    zz._remote_session = lambda t: _No2()
+    zz._apply_add = lambda t, sid, name, ip: None
+    zz._apply_remove = lambda t, sid, name, ip: None
+
+    def raise_failed(*a):
+        raise zz._LedgerWriteFailed()
+
+    zz._update_ledger = raise_failed
+    zz._record_sync_result = lambda tid, err: events["result"].append(err)
+    zz._maybe_alert = lambda t, err: events["alert"].append(err)
+    zz._sync_locked(4)
+    check(
+        events["result"] == [zz._LEDGER_WRITE_FAILED] and events["alert"] == [zz._LEDGER_WRITE_FAILED],
+        f"_sync_locked (1.3.0): a ledger write that failed is a failed sync with its own sentence, recorded and alerted (got {events})",
+    )
+
+    # the statements of a good write: one transaction, per family, removals first
+    z = load_plugin()
+    fdb = FakeDBLite()
+    z._get_db = lambda: fdb
+    z._update_ledger(7, [("nas", "10.0.0.6", "lease")], ["nas"], [("nas", "fd00::6", "lease")], ["tv"])
+    kinds = [(s[0], s[2][-1] if s[0] == "INSERT" else s[2][2]) for s in fdb.statements]
+    check(
+        kinds == [("DELETE", 4), ("INSERT", 4), ("DELETE", 6), ("INSERT", 6)] and fdb.committed == 1,
+        f"_update_ledger (1.3.0): one commit, each family's removals before its upserts, the family in every statement (got {kinds})",
+    )
+
+    # ── BU17: a 200 that is not the server's list ────────────────────────────────
+    r = load_plugin()
+    ph = {"url": "http://pi", "allow_self_signed": 0}
+    ag = {"url": "http://ag", "domain": "lan", "allow_self_signed": 0, "credential": ""}
+    bodies_pihole = (
+        ("a login page (not JSON)", r.NOT_JSON),
+        ("an empty body", r.NOT_JSON),
+        ("JSON null", None),
+        ("an empty object", {}),
+        ("a list", []),
+        ("an object with no config", {"took": 0.1}),
+        ("config with no dns", {"config": {}}),
+        ("dns with no hosts", {"config": {"dns": {}}}),
+        ("hosts that is not a list", {"config": {"dns": {"hosts": "10.0.0.5 nas"}}}),
+    )
+    for label, body in bodies_pihole:
+        r._http_call = lambda method, url, body=body, **kw: (200, body)
+        try:
+            got = r._pihole_fetch_remote(ph, None)
+        except r._SyncError as e:
+            got = f"error: {e}"
+        check(
+            isinstance(got, str) and got.startswith("error: Pi-hole answered, but not with its list"),
+            f"_pihole_fetch_remote (BU17): a 200 with {label} is a failed read, not an empty server (got {got!r})",
+        )
+    r._http_call = lambda method, url, **kw: (200, {"config": {"dns": {"hosts": []}}})
+    check(
+        r._pihole_fetch_remote(ph, None) == set(),
+        "_pihole_fetch_remote (BU17): the server's real empty list is an empty server",
+    )
+    r._http_call = lambda method, url, **kw: (
+        200,
+        {"config": {"dns": {"hosts": ["10.0.0.5 nas", "FD00::5 nas", 7, "junk"]}}},
+    )
+    check(
+        r._pihole_fetch_remote(ph, None) == {("nas", "10.0.0.5"), ("nas", "fd00::5")},
+        "_pihole_fetch_remote (1.3.0): an IPv6 line is a pair in the compressed form; a line that is no text is skipped",
+    )
+    bodies_adguard = (
+        ("a login page (not JSON)", r.NOT_JSON),
+        ("an empty body", r.NOT_JSON),
+        ("an object", {"error": "no"}),
+        ("a string", "ok"),
+        ("a list of text", ["nas.lan"]),
+        ("a list with a number", [{"domain": "nas.lan", "answer": "10.0.0.5"}, 3]),
+    )
+    for label, body in bodies_adguard:
+        r._http_call = lambda method, url, body=body, **kw: (200, body)
+        try:
+            got = r._adguard_fetch_remote(ag)
+        except r._SyncError as e:
+            got = f"error: {e}"
+        check(
+            isinstance(got, str) and got.startswith("error: AdGuard Home answered, but not with its list"),
+            f"_adguard_fetch_remote (BU17): a 200 with {label} is a failed read, not an empty server (got {got!r})",
+        )
+    r._http_call = lambda method, url, **kw: (200, [])
+    check(
+        r._adguard_fetch_remote(ag) == set(),
+        "_adguard_fetch_remote (BU17): the server's real empty list is an empty server",
+    )
+    r._http_call = lambda method, url, **kw: (200, None)
+    try:
+        got = "set()" if r._adguard_fetch_remote(ag) == set() else "other"
+    except r._SyncError:
+        got = "error"
+    check(got == EXPECT_ADGUARD_NULL, f"_adguard_fetch_remote (BU17): JSON null is {EXPECT_ADGUARD_NULL} (got {got})")
+    r._http_call = lambda method, url, **kw: (
+        200,
+        [
+            {"domain": "nas.lan", "answer": "FD00:0:0::5", "enabled": True},
+            {"domain": "nas.lan", "answer": "10.0.0.5"},
+            {"domain": "alias.lan", "answer": "nas.lan"},
+        ],
+    )
+    got = r._adguard_fetch_remote(ag)
+    check(
+        got == {("nas", "fd00::5"), ("nas", "10.0.0.5"), ("alias", "nas.lan")},
+        f"_adguard_fetch_remote (1.3.0): an IPv6 answer is in the compressed form, an IPv4 answer and a name as they were (got {got})",
+    )
+    # a failed read stops the sync before any call: nothing is removed
+    z = make([{"name": "nas", "ip": "10.0.0.5", "source": "lease", "family": 4}], [])
+    z._leases4_of_subnet = lambda sid: []
+    z._fetch_remote = lambda target, sid=None: r._pihole_fetch_remote(ph, None)
+    r._http_call = lambda method, url, **kw: (200, r.NOT_JSON)
+    z._http_call = r._http_call
+    z._pihole_fetch_remote = r._pihole_fetch_remote
+    z._fetch_remote = lambda target, sid=None: (_ for _ in ()).throw(
+        z._SyncError("Pi-hole answered, but not with its list")
+    )
+    ev = run_sync_with(z, dict(target, sources="leases"))
+    check(
+        ev["add"] == []
+        and ev["remove"] == []
+        and ev["ledger"] == []
+        and ev["result"]
+        and "answered, but not" in ev["result"][0],
+        f"_sync_locked (BU17): a failed read of the server's list removes and adds nothing (got {ev})",
+    )
+
+    # ── the switch: the form, the toggle and what a viewer or a hidden server gets ─
+    t = load_plugin()
+    saved = []
+    t.flash = lambda msg, cat="message": saved.append((cat, msg))
+    t.redirect = lambda where: "redirect"
+    t.url_for = lambda endpoint, **kw: endpoint
+    t._audit = lambda *a: None
+    t._can = lambda sid: True
+    t._touch_target = lambda tid: saved.append(("touched", tid))
+    row = {
+        "id": 3,
+        "name": "dns",
+        "kind": "adguard",
+        "subnet_ids": "[1]",
+        "enabled": 1,
+        "previewed_at": _dt(2026, 12, 20),
+        "publish_ipv6": 0,
+    }
+    t._load_target = lambda tid: dict(row)
+    fdb = FakeDBLite()
+    t._get_db = lambda: fdb
+    t._ipv6_enabled = lambda: False
+    t.current_user.role = "admin"
+    t.toggle_ipv6(3)
+    check(
+        fdb.statements == [] and any("IPv6 is off in Jen" in m for _c, m in saved),
+        f"toggle_ipv6: turning the switch ON while IPv6 is off in Jen is refused and writes nothing (got {saved})",
+    )
+    saved.clear()
+    t._ipv6_enabled = lambda: True
+    t.toggle_ipv6(3)
+    check(
+        [(s[0], s[2]) for s in fdb.statements] == [("UPDATE", (3,))]
+        and "publish_ipv6=1, previewed_at=NULL" in fdb.statements[0][1]
+        and fdb.committed == 1
+        and not any(x[0] == "touched" for x in saved),
+        f"toggle_ipv6: turning it ON clears the preview, so the next sync waits for one (got {fdb.statements})",
+    )
+    saved.clear()
+    row["publish_ipv6"] = 1
+    fdb = FakeDBLite()
+    t._get_db = lambda: fdb
+    t._ipv6_enabled = lambda: False
+    t.toggle_ipv6(3)
+    check(
+        "publish_ipv6=0" in fdb.statements[0][1]
+        and "previewed_at" not in fdb.statements[0][1]
+        and ("touched", 3) in saved,
+        f"toggle_ipv6: turning it OFF needs no IPv6 in Jen, keeps the preview and asks for a sync that removes the AAAA records (got {fdb.statements}, {saved})",
+    )
+    saved.clear()
+    fdb = FakeDBLite()
+    t._get_db = lambda: fdb
+    t._can = lambda sid: sid is not None and sid == 2
+    t.toggle_ipv6(3)
+    check(
+        fdb.statements == [] and any("not found" in m for _c, m in saved),
+        f"toggle_ipv6: a DNS server in subnets the caller cannot see is 'not found' and nothing is written (got {saved})",
+    )
+    saved.clear()
+    t._can = lambda sid: True
+    t.current_user.role = "viewer"
+    GATE_CALLS.clear()
+    fdb = FakeDBLite()
+    t._get_db = lambda: fdb
+    t.toggle_ipv6(3)
+    check(
+        fdb.statements == [] and GATE_CALLS and GATE_CALLS[0][0] == "flash",
+        "toggle_ipv6: a viewer is refused by the write gate, nothing is written",
+    )
+    t.current_user.role = "admin"
+
+
+class FakeDBLite:
+    """A database that records its statements: (VERB, sql, params)."""
+
+    def __init__(self):
+        self.statements = []
+        self.committed = 0
+
+    def cursor(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=()):
+        self.statements.append((sql.split()[0].upper(), sql, params))
+
+    def fetchone(self):
+        return None
+
+    def fetchall(self):
+        return []
+
+    def commit(self):
+        self.committed += 1
+
+    def close(self):
+        pass
+
+
+def run_sync_with(z, target_row):
+    """Run `_sync_locked` of a prepared plugin copy `z` with its remote session, calls and ledger recorded."""
+    from datetime import datetime as _dt
+
+    events = {"add": [], "remove": [], "ledger": [], "result": [], "alert": []}
+
+    class _Db:
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=()):
+            pass
+
+        def fetchone(self):
+            return dict(target_row, enabled=1, previewed_at=_dt(2026, 12, 20))
+
+        def close(self):
+            pass
+
+    class _No:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *a):
+            return False
+
+    z._get_db = lambda: _Db()
+    z._remote_session = lambda t: _No()
+    z._apply_add = lambda t, sid, name, ip: events["add"].append((name, ip))
+    z._apply_remove = lambda t, sid, name, ip: events["remove"].append((name, ip))
+    z._update_ledger = lambda *a: events["ledger"].append(a)
+    z._record_sync_result = lambda tid, err: events["result"].append(err)
+    z._maybe_alert = lambda t, err: events["alert"].append(err)
+    z._sync_locked(target_row["id"])
+    return events
+
+
+# a real AdGuard Home with no rewrite answers `[]` (lane F, FACTS.md Q1), so JSON null is not its list
+EXPECT_ADGUARD_NULL = "error"
+
+
 def main():
     p = load_plugin()
 
@@ -989,13 +1747,18 @@ def main():
     row = {"id": 4, "subnet_ids": "[1]", "sources": "reservations", "domain": "lan"}
     plan, desired, _s, ledger, _sk, why = q._plan_for_target(row)
     check(
-        plan == {"add": [], "update": [], "remove": [], "present": []} and desired == {} and why == q._SOURCE_FAILED,
+        plan == {"add": [], "update": [], "remove": [], "present": []}
+        and desired == {}
+        and why == q.source_failed_text("reservations"),
         f"_plan_for_target: reservations that could not be read plan nothing, above all no remove, and say so (got {plan}, {why!r})",
     )
     row["sources"] = "ipam"
     q._ipam_for_subnets = lambda subnet_ids: []
     why = q._plan_for_target(row)[5]
-    check(why != q._SOURCE_FAILED, f"_plan_for_target: a source the server does not use is not read (got {why!r})")
+    check(
+        why != q.source_failed_text("reservations"),
+        f"_plan_for_target: a source the server does not use is not read (got {why!r})",
+    )
 
     # ── 1.1.2: the failure alert has no subnet, so it is sent scoped=True: a channel limited to some subnets never receives it ──
     r = load_plugin()  # an untouched copy: p._maybe_alert was replaced by a recorder above
@@ -1562,7 +2325,7 @@ def main():
         w._remote_session = lambda t: _NoSession()
         w._apply_add = lambda t, sid, name, ip: events["add"].append(name)
         w._apply_remove = lambda t, sid, name, ip: events["remove"].append(name)
-        w._update_ledger = lambda tid, ups, rems: events["ledger_write"].append((ups, rems))
+        w._update_ledger = lambda tid, ups, rems, *more: events["ledger_write"].append((ups, rems))
         w._record_sync_result = lambda tid, err: events["result"].append(err)
         w._maybe_alert = lambda t, err: events["alert"].append(err)
         w._sync_locked(target["id"])
@@ -1585,7 +2348,7 @@ def main():
         w._get_db = later
         plan, desired, _s, led, _sk, why = w._plan_for_target(dict(ipam_row))
         check(
-            plan == NOTHING and desired == {} and led == {} and why == w._SOURCE_FAILED,
+            plan == NOTHING and desired == {} and led == {} and why == w.source_failed_text("ipam"),
             f"_plan_for_target, ipam source: {label} plans nothing and says so (got {plan}, {why!r})",
         )
         check(
@@ -1607,8 +2370,8 @@ def main():
             ev["add"] == []
             and ev["remove"] == []
             and ev["ledger_write"] == []
-            and ev["result"] == [w._SOURCE_FAILED]
-            and ev["alert"] == [w._SOURCE_FAILED]
+            and ev["result"] == [w.source_failed_text("ipam")]
+            and ev["alert"] == [w.source_failed_text("ipam")]
             and not any("ds_records" in s for s in statements)
             and w.touched == {"ledger": 0, "fetch": 0},
             f"_sync_locked, ipam source: {label} removes and adds nothing, writes no ledger statement, records the failure and alerts (got {ev})",
@@ -1728,6 +2491,8 @@ def main():
         w._target_subnets({"subnet_ids": "not json"}) == [] and w._target_subnets({"subnet_ids": "[3]"}) == [3],
         "_target_subnets: the tolerant reader the pages use is as it was",
     )
+
+    ipv6_checks()
 
     src_now = pathlib.Path(ROOT, "plugin.py").read_text(encoding="utf-8")
     check("urlopen(" not in src_now, "plugin source: no `urlopen(` (every call goes through the no-redirect opener)")

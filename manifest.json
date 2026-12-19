@@ -1,10 +1,10 @@
 {
   "id": "dns-sync",
   "name": "Local DNS Sync",
-  "version": "1.2.1",
-  "description": "Pushes DHCP names into Pi-hole or AdGuard Home local DNS so hostnames like nas.lan resolve without Kea DDNS — Jen only ever touches records it created itself (a ledger), and an Unbound export is offered for setups with no API.",
+  "version": "1.3.0",
+  "description": "Pushes DHCP names into Pi-hole or AdGuard Home local DNS so hostnames like nas.lan resolve without Kea DDNS — Jen only ever touches records it created itself (a ledger), and an Unbound export is offered for setups with no API. AAAA records for IPv6 addresses are an option per DNS server, off until chosen.",
   "author": "Matthew Thibodeau",
-  "requires_jen": "7.3.0",
+  "requires_jen": "7.4.0",
   "kea_stores": ["sql", "api"],
   "plugin_api": 3,
   "tags": [
@@ -23,6 +23,11 @@
   ],
   "db_migrations": [
     {"version": 1, "description": "ds_targets table", "sql": "CREATE TABLE IF NOT EXISTS ds_targets (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100) NOT NULL, kind ENUM('pihole','adguard') NOT NULL, url VARCHAR(255) NOT NULL, credential TEXT, domain VARCHAR(63) NOT NULL DEFAULT 'lan', sources SET('leases','reservations','ipam') NOT NULL DEFAULT 'leases,reservations', subnet_ids JSON NULL, allow_self_signed TINYINT(1) NOT NULL DEFAULT 0, enabled TINYINT(1) NOT NULL DEFAULT 0, previewed_at DATETIME NULL, last_sync_at DATETIME NULL, last_error VARCHAR(300) NULL, last_alert_at DATETIME NULL, created_by VARCHAR(100), created_at DATETIME DEFAULT CURRENT_TIMESTAMP)"},
-    {"version": 2, "description": "ds_records table (the ledger)", "sql": "CREATE TABLE IF NOT EXISTS ds_records (id INT AUTO_INCREMENT PRIMARY KEY, target_id INT NOT NULL, name VARCHAR(63) NOT NULL, ip VARCHAR(15) NOT NULL, source ENUM('lease','reservation','ipam') NOT NULL, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY ux_target_name (target_id, name))"}
+    {"version": 2, "description": "ds_records table (the ledger)", "sql": "CREATE TABLE IF NOT EXISTS ds_records (id INT AUTO_INCREMENT PRIMARY KEY, target_id INT NOT NULL, name VARCHAR(63) NOT NULL, ip VARCHAR(15) NOT NULL, source ENUM('lease','reservation','ipam') NOT NULL, created_at DATETIME DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY ux_target_name (target_id, name))"},
+    {"version": 3, "description": "ds_records.family: 4 for an A record (every row so far), 6 for an AAAA record", "sql": "ALTER TABLE ds_records ADD COLUMN family TINYINT NOT NULL DEFAULT 4"},
+    {"version": 4, "description": "ds_records.ip holds an IPv6 address", "sql": "ALTER TABLE ds_records MODIFY COLUMN ip VARCHAR(45) NOT NULL"},
+    {"version": 5, "description": "one record per server, name and family", "sql": "ALTER TABLE ds_records ADD UNIQUE KEY ux_target_name_family (target_id, name, family)"},
+    {"version": 6, "description": "the key of one record per server and name goes: a name may have an A and an AAAA record", "sql": "ALTER TABLE ds_records DROP INDEX ux_target_name"},
+    {"version": 7, "description": "ds_targets.publish_ipv6: the switch for AAAA records, off", "sql": "ALTER TABLE ds_targets ADD COLUMN publish_ipv6 TINYINT(1) NOT NULL DEFAULT 0"}
   ]
 }

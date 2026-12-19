@@ -34,8 +34,8 @@
     {% endif %}
 </div>
 
-{% if ipv6_enabled %}
-<div class="alert alert-info">{{ icon("info") }} DNS Sync tracks IPv4 addresses only.</div>
+{% if ipv6_on %}
+<div class="alert alert-info">{{ icon("info") }} DNS Sync writes A records. A DNS server that has "Publish IPv6 (AAAA) records" on gets AAAA records as well. It is off until you turn it on.</div>
 {% endif %}
 
 {% if not rows %}
@@ -75,7 +75,8 @@
             {% else %}<span class="muted">{{ icon("circle") }} Paused</span>{% endif %}
             {% if r.last_error %}<span class="bad small" title="{{ r.last_error }}">{{ icon("triangle-alert") }}</span>{% endif %}
         </td>
-        <td data-m="hide" class="small">{{ r.sources.replace(',', ', ') }}</td>
+        <td data-m="hide" class="small">{{ r.sources.replace(',', ', ') }}{% if r.publish_ipv6 %}, AAAA{% endif %}
+            {% if r.publish_ipv6 and not ipv6_on %}<div class="muted">{{ ipv6_off_note }}</div>{% endif %}</td>
         <td data-m="hide">
             <a href="#" class="ds-records-link" data-id="{{ r.id }}" data-name="{{ r.name }}">{{ r.record_count }}</a>
         </td>
@@ -85,6 +86,14 @@
                 <a class="btn btn-sm btn-secondary" title="Export Unbound local-data" aria-label="Export Unbound local-data" href="{{ url_for('dns_sync.export_unbound', target_id=r.id) }}">{{ icon("download") }}</a>
                 {% if is_admin and r.can_manage %}
                 <button class="btn btn-sm btn-secondary ds-preview-btn" title="Preview" aria-label="Preview" data-id="{{ r.id }}" data-name="{{ r.name }}">{{ icon("eye") }}</button>
+                {% if ipv6_on or r.publish_ipv6 %}
+                <form method="POST" action="{{ url_for('dns_sync.toggle_ipv6', target_id=r.id) }}" class="contents">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="btn btn-sm btn-secondary" title="{{ 'Stop publishing IPv6 (AAAA) records' if r.publish_ipv6 else 'Publish IPv6 (AAAA) records' }}" aria-label="{{ 'Stop publishing IPv6 (AAAA) records' if r.publish_ipv6 else 'Publish IPv6 (AAAA) records' }}">
+                        {{ icon("network") }}
+                    </button>
+                </form>
+                {% endif %}
                 <form method="POST" action="{{ url_for('dns_sync.toggle_target', target_id=r.id) }}" class="contents">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <button type="submit" class="btn btn-sm btn-secondary" title="{{ 'Pause' if r.enabled else 'Enable' }}" aria-label="{{ 'Pause' if r.enabled else 'Enable' }}">
@@ -154,6 +163,12 @@
             <label class="flex items-center gap-1"><input type="checkbox" name="sources" value="{{ s }}" {% if s != 'ipam' %}checked{% endif %}> {{ s }}</label>
             {% endfor %}
         </div>
+        {% if ipv6_on %}
+        <div class="form-group">
+            <label><input type="checkbox" name="publish_ipv6"> Publish IPv6 (AAAA) records</label>
+            <div class="form-hint">Adds an AAAA record for a client's IPv6 address (a lease's or a reservation's) beside its A record. Off until you turn it on.</div>
+        </div>
+        {% endif %}
         <div class="form-group">
             <label><input type="checkbox" name="scope_all" checked id="ds-scope-all"> All subnets I can access</label>
         </div>
@@ -243,25 +258,43 @@ document.querySelectorAll('.ds-preview-btn').forEach(function(btn) {
                     items.forEach(function(it) { html += '<li class="mono">' + render(it) + '</li>'; });
                     html += '</ul>';
                 }
-                section('Add', d.add, function(it) { return escapeHtml(it[0]) + ' → ' + escapeHtml(it[1]); });
-                section('Update', d.update, function(it) { return escapeHtml(it[0]) + ' → ' + escapeHtml(it[1]); });
-                section('Remove', d.removals || d.remove, function(it) {
+                function pair(it) { return escapeHtml(it[0]) + ' → ' + escapeHtml(it[1]); }
+                function removal(it) {
                     if (!Array.isArray(it)) { return escapeHtml(it); }
                     return escapeHtml(it[0]) + (it[1] ? ' → ' + escapeHtml(it[1]) : '');
-                });
-                if (d.present && d.present.length) {
-                    section('Already on the server, left alone', d.present, function(it) { return escapeHtml(it[0]) + ' → ' + escapeHtml(it[1]); });
                 }
-                if (d.disabled && d.disabled.length) {
-                    section('On the server but switched off there, left alone', d.disabled, function(it) { return escapeHtml(it[0]) + ' → ' + escapeHtml(it[1]); });
-                    html += '<p class="muted">These names do not resolve until the record is switched on or removed on the server. Jen does not add a second record beside one that is switched off.</p>';
-                }
-                if (d.skipped && d.skipped.length) {
-                    html += '<h4>Skipped (' + d.skipped.length + ')</h4><ul>';
-                    d.skipped.forEach(function(s) {
+                function skipped(list) {
+                    html += '<h4>Skipped (' + list.length + ')</h4><ul>';
+                    list.forEach(function(s) {
                         html += '<li class="muted">' + escapeHtml(s.ip) + ' (' + escapeHtml(s.raw) + '): ' + escapeHtml(s.reason) + '</li>';
                     });
                     html += '</ul>';
+                }
+                section('Add', d.add, pair);
+                section('Update', d.update, pair);
+                section('Remove', d.removals || d.remove, removal);
+                if (d.present && d.present.length) {
+                    section('Already on the server, left alone', d.present, pair);
+                }
+                if (d.disabled && d.disabled.length) {
+                    section('On the server but switched off there, left alone', d.disabled, pair);
+                    html += '<p class="muted">These names do not resolve until the record is switched on or removed on the server. Jen does not add a second record beside one that is switched off.</p>';
+                }
+                if (d.skipped && d.skipped.length) { skipped(d.skipped); }
+                if (d.ipv6_note) {
+                    html += '<div class="alert alert-info">' + escapeHtml(d.ipv6_note) + '</div>';
+                }
+                if (d.add6) {
+                    section('Add AAAA', d.add6, pair);
+                    section('Update AAAA', d.update6, pair);
+                    section('Remove AAAA', d.removals6 || d.remove6, removal);
+                    if (d.present6 && d.present6.length) {
+                        section('AAAA already on the server, left alone', d.present6, pair);
+                    }
+                    if (d.disabled6 && d.disabled6.length) {
+                        section('AAAA on the server but switched off there, left alone', d.disabled6, pair);
+                    }
+                    if (d.skipped6 && d.skipped6.length) { skipped(d.skipped6); }
                 }
                 html += '<p class="small muted">Preview recorded. This DNS server can now be enabled.</p>';
                 body.innerHTML = html;
@@ -287,10 +320,11 @@ document.querySelectorAll('.ds-records-link').forEach(function(a) {
                 if (d && d.failed) { body.textContent = 'The records could not be loaded.'; return; }
                 var rows = (d && d.rows) || [];
                 if (!rows.length) { body.textContent = 'No records for this DNS server yet.'; return; }
-                var html = '<table class="rowlist"><thead><tr><th>Name</th><th>IP</th><th>Source</th></tr></thead><tbody>';
+                var typed = rows.some(function(r) { return !!r.type; });
+                var html = '<table class="rowlist"><thead><tr><th>Name</th>' + (typed ? '<th>Type</th>' : '') + '<th>IP</th><th>Source</th></tr></thead><tbody>';
                 rows.forEach(function(r) {
-                    html += '<tr><td class="mono">' + escapeHtml(r.name) + '</td><td class="mono">' + escapeHtml(r.ip) +
-                            '</td><td>' + escapeHtml(r.source) + '</td></tr>';
+                    html += '<tr><td class="mono">' + escapeHtml(r.name) + '</td>' + (typed ? '<td>' + escapeHtml(r.type || 'A') + '</td>' : '') +
+                            '<td class="mono">' + escapeHtml(r.ip) + '</td><td>' + escapeHtml(r.source) + '</td></tr>';
                 });
                 html += '</tbody></table>';
                 body.innerHTML = html;

@@ -316,6 +316,51 @@ def normalize_desired(raw_desired):
     return {name: (ip, source_by_ip[ip]) for ip, name in deduped}, skipped
 
 
+_SHARED_NAME = "its name is shared by more than one client and this address cannot be matched to the client the A record of that name is for"
+
+
+def _mac_key(value):
+    """Pure: a hardware address as the text two sources are compared on (capitals, no separators); "" when there is none."""
+    return "".join(ch for ch in str(value or "").upper() if ch in "0123456789ABCDEF")
+
+
+def decide_aaaa_names(a_pairs, a_macs, v6_pairs, v6_macs):
+    """Pure: (1.3.1) the AAAA names, decided with the A half so that one name is one client. `a_pairs` and `v6_pairs` are `[(ip, normalized
+    name)]`, `a_macs` and `v6_macs` `{ip: MAC}` for the candidates whose client's hardware address is known (a MAC is never read out of a
+    DUID). The A half is what `dedupe_names` makes of `a_pairs`, as before. An AAAA address whose MAC is the MAC of an A candidate of that
+    name takes that A record's final name (`nas-2` too). One that cannot be matched keeps the bare name only when nobody else could be meant
+    by it: at most one A address, one AAAA address, and no two different known MACs. Otherwise it is skipped with a reason, never suffixed
+    on its own. Returns `([(ipv6, final name)], [(ipv6, name, reason)])`."""
+    a_final = {ip: name for (ip, _base), (_ip, name) in zip(a_pairs, dedupe_names(a_pairs), strict=True)}
+    a_by_name, v6_by_name = {}, {}
+    for ip, name in a_pairs:
+        a_by_name.setdefault(name, set()).add(ip)
+    for ip, name in v6_pairs:
+        v6_by_name.setdefault(name, set()).add(ip)
+    out, skipped, used = [], [], set()
+    for ip, name in sorted(v6_pairs, key=lambda pair: ipaddress.ip_address(pair[0])):
+        mac = _mac_key(v6_macs.get(ip))
+        held = sorted(a_by_name.get(name, ()), key=ipaddress.ip_address)
+        mine = [a for a in held if mac and _mac_key(a_macs.get(a)) == mac]
+        if mine:
+            final = a_final[mine[0]]
+        elif (
+            len(held) > 1
+            or len(v6_by_name[name]) > 1
+            or any(mac and _mac_key(a_macs.get(a)) not in ("", mac) for a in held)
+        ):
+            skipped.append((ip, name, _SHARED_NAME))
+            continue
+        else:
+            final = name
+        if final in used:  # two AAAA addresses of one client under one name: the lowest address is the record
+            skipped.append((ip, name, _SHARED_NAME))
+            continue
+        used.add(final)
+        out.append((ip, final))
+    return out, skipped
+
+
 def plan_sync(desired, ledger, remote):
     """Pure. `desired` and `ledger` are `{name: ip}`; `remote` is the SET of
     `(name, ip)` pairs the server holds (a name may have several records).
@@ -711,7 +756,14 @@ def _leases_for_subnets(subnet_ids):
         for sid in subnet_ids:
             for row in _leases4_of_subnet(sid):
                 if row.get("hostname"):
-                    rows.append({"ip": row["ip"], "hostname": row["hostname"], "subnet_id": row["subnet_id"]})
+                    rows.append(
+                        {
+                            "ip": row["ip"],
+                            "hostname": row["hostname"],
+                            "subnet_id": row["subnet_id"],
+                            "mac": row.get("mac_hex") or "",
+                        }
+                    )
         return rows
     except Exception as e:
         logger.warning(f"DNS Sync: lease source failed: {e}")
@@ -729,7 +781,9 @@ def _reservations_for_subnets(subnet_ids):
                 continue
             if row.get("subnet_id") is None or int(row["subnet_id"]) not in wanted:
                 continue
-            rows.append({"ip": row["ip"], "hostname": row["hostname"], "subnet_id": row["subnet_id"]})
+            # (1.3.1) the identifier is a hardware address only for type 0; a DUID, a circuit id, a client id or a flex id names no MAC
+            mac = row.get("ident_hex") or "" if row.get("ident_type") == 0 else ""
+            rows.append({"ip": row["ip"], "hostname": row["hostname"], "subnet_id": row["subnet_id"], "mac": mac})
         return rows
     except Exception as e:
         logger.warning(f"DNS Sync: reservation source failed: {e}")
@@ -775,7 +829,7 @@ def _lease_name_key(hostname):
     return name or str(hostname).strip().lower()
 
 
-def pick_candidates6(leases, reservations, wanted, subnet6_map):
+def pick_candidates6(leases, reservations, wanted, subnet6_map, macs=None):
     """Pure: (1.3.0) the IPv6 candidates of one DNS server as `(lease entries, reservation entries)`, each entry `{"ip", "hostname",
     "subnet_id"}` with `ip` in the compressed form and `subnet_id` the IPv4 subnet the entry's IPv6 subnet is paired with.
 
@@ -786,9 +840,14 @@ def pick_candidates6(leases, reservations, wanted, subnet6_map):
     Leases: only an address (`IA_NA`; never a delegated prefix and never a temporary address) that has a hostname. A client (a
     DUID) that holds several addresses under one name is ONE candidate, its lowest address. A client that also holds a reservation
     under that name is the reservation's candidate alone (its first address): a reservation of a DUID or of a hardware address
-    that Kea captured links the two. Reservations: only an address (never a prefix), the first one a reservation lists."""
+    that Kea captured links the two. Reservations: only an address (never a prefix), the first one a reservation lists.
+
+    (1.3.1) `macs`, when a dict is given, is filled with `{ip: MAC}` for each entry returned whose client's hardware address is known: a
+    lease's, when kea-dhcp6 captured it, and a reservation's, when it is by hardware address (or when a lease of the client that holds it
+    carries one). A MAC is never read out of a DUID. The entries themselves are as in 1.3.0."""
     wanted = {int(v) for v in wanted}
-    res_entries, res_links = [], {}
+    macs = {} if macs is None else macs
+    res_entries, res_links, res_by_link = [], {}, {}
     for row in reservations or []:
         sid = row.get("subnet_id")
         pair = pair_of_subnet6(sid, subnet6_map) if sid is not None else None
@@ -801,8 +860,11 @@ def pick_candidates6(leases, reservations, wanted, subnet6_map):
         entry = {"ip": canonical_ip(addresses[0]), "hostname": hostname, "subnet_id": pair}
         res_entries.append(entry)
         ident = (row.get("ident_hex") or "").upper()
+        if ident and row.get("ident_type") == 0:
+            macs[entry["ip"]] = ident
         if ident and row.get("ident_type") in (0, 1):
             res_links.setdefault((row["ident_type"], ident), set()).add(_lease_name_key(hostname))
+            res_by_link.setdefault((row["ident_type"], ident, _lease_name_key(hostname)), entry)
     groups = {}
     for row in leases or []:
         if row.get("lease_type") != "IA_NA" or not row.get("hostname") or ip_family(row.get("address")) != 6:
@@ -832,15 +894,22 @@ def pick_candidates6(leases, reservations, wanted, subnet6_map):
             held["name_key"] in res_links.get((0, held["mac"]), ()) if held["mac"] else False
         )
         if linked:
+            # the reservation stands for this client; the hardware address Kea captured on its lease is the reservation's too
+            for link in ((1, held["duid"]), (0, held["mac"])):
+                entry = res_by_link.get((*link, held["name_key"])) if link[1] else None
+                if entry is not None and held["mac"]:
+                    macs.setdefault(entry["ip"], held["mac"])
             continue
         lease_entries.append(
             {"ip": held["address"].compressed, "hostname": held["hostname"], "subnet_id": held["subnet_id"]}
         )
+        if held["mac"]:
+            macs[held["address"].compressed] = held["mac"]
     lease_entries.sort(key=lambda e: (ipaddress.IPv6Address(e["ip"]), e["hostname"]))
     return lease_entries, res_entries
 
 
-def _sources6_for_subnets(subnet_ids, sources):
+def _sources6_for_subnets(subnet_ids, sources, macs=None):
     """(1.3.0) The IPv6 lease and reservation candidates for a server's scope, read through Jen. A source that could not be read is
     `_SourceFailed("leases6")` or `_SourceFailed("reservations6")`, never an empty one (a raise from Jen's door includes kea-dhcp6
     not answering, a part of its store not read, and IPv6 being switched off while the sync ran). A source the server does not
@@ -858,7 +927,7 @@ def _sources6_for_subnets(subnet_ids, sources):
         except Exception as e:
             logger.warning(f"DNS Sync: IPv6 reservation source failed: {type(e).__name__}")
             raise _SourceFailed("reservations6") from e
-    return pick_candidates6(leases, reservations, subnet_ids, _subnet6_map())
+    return pick_candidates6(leases, reservations, subnet_ids, _subnet6_map(), macs)
 
 
 def _target_subnets_strict(target):
@@ -887,33 +956,69 @@ def _target_subnets_strict(target):
     return out
 
 
-def _desired_for_target(target):
+def _desired_for_target(target, identity=None):
     """(desired `{name: ip}`, source_by_name `{name: source}`, skipped). Raises `_ScopeInvalid` for a saved scope that cannot be
-    read and `_SourceFailed` for a source that could not be read."""
+    read and `_SourceFailed` for a source that could not be read.
+
+    (1.3.1) `identity`, when a dict is given, is filled with what the AAAA half needs to decide a name with this one:
+    `{"pairs": [(ip, normalized name)], "macs": {ip: MAC}}` of the A candidates, from the lists read here (nothing is read twice)."""
     subnet_ids = _target_subnets_strict(target)
     sources = set((target.get("sources") or "").split(",")) & set(_SOURCES)
+    leases = (
+        _leases_for_subnets(subnet_ids) if "leases" in sources else []
+    )  # a source the server does not use is not read
+    reservations = _reservations_for_subnets(subnet_ids) if "reservations" in sources else []
     raw = build_desired(
         sources,
-        _leases_for_subnets(subnet_ids) if "leases" in sources else [],  # a source the server does not use is not read
-        _reservations_for_subnets(subnet_ids) if "reservations" in sources else [],
+        leases,
+        reservations,
         _ipam_for_subnets(subnet_ids) if "ipam" in sources else [],
     )
+    if identity is not None:
+        macs = {}
+        for entry in leases + reservations:
+            # an address reserved to a client is leased to that client: a reservation with no hardware address keeps the lease's
+            if entry.get("hostname") and (entry.get("mac") or entry["ip"] not in macs):
+                macs[entry["ip"]] = entry.get("mac") or ""
+        identity["pairs"] = [
+            (ip, name) for ip, (hostname, _source) in raw.items() if (name := normalize_name(hostname)[0])
+        ]
+        identity["macs"] = {ip: mac for ip, mac in macs.items() if mac}
     desired_with_source, skipped = normalize_desired(raw)
     desired = {name: ip for name, (ip, _source) in desired_with_source.items()}
     source_by_name = {name: source for name, (_ip, source) in desired_with_source.items()}
     return desired, source_by_name, skipped
 
 
-def _desired6_for_target(target):
+def _desired6_for_target(target, a_identity=None):
     """(1.3.0) The same as `_desired_for_target` for the AAAA records: (desired `{name: ipv6}`, source_by_name, skipped). Only for a
-    server whose switch is on and while IPv6 is on in Jen (the caller asks). Raises `_ScopeInvalid` and `_SourceFailed` likewise."""
+    server whose switch is on and while IPv6 is on in Jen (the caller asks). Raises `_ScopeInvalid` and `_SourceFailed` likewise.
+
+    (1.3.1) A name is decided once for both families (`decide_aaaa_names`): `a_identity` is what `_desired_for_target` filled
+    (read here when the caller has none). An address that cannot be matched to the client the A record of its name is for is in
+    `skipped`, with the reason, and is wanted no more: a record Jen published for it is removed through the ledger."""
+    if a_identity is None:
+        a_identity = {}
+        _desired_for_target(target, a_identity)
     subnet_ids = _target_subnets_strict(target)
     sources = set((target.get("sources") or "").split(",")) & set(_SOURCES)
-    lease_entries, reservation_entries = _sources6_for_subnets(subnet_ids, sources)
+    macs6 = {}
+    lease_entries, reservation_entries = _sources6_for_subnets(subnet_ids, sources, macs6)
     raw = build_desired(sources - {"ipam"}, lease_entries, reservation_entries, [])
-    desired_with_source, skipped = normalize_desired(raw)
-    desired = {name: ip for name, (ip, _source) in desired_with_source.items()}
-    source_by_name = {name: source for name, (_ip, source) in desired_with_source.items()}
+    v6_pairs, skipped = [], []
+    source_by_ip = {}
+    for ip, (hostname, source) in raw.items():
+        name, reason = normalize_name(hostname)
+        if name is None:
+            skipped.append((ip, hostname, reason))
+            continue
+        v6_pairs.append((ip, name))
+        source_by_ip[ip] = source
+    decided, shared = decide_aaaa_names(a_identity["pairs"], a_identity["macs"], v6_pairs, macs6)
+    name_of = dict(v6_pairs)
+    skipped.extend((ip, name_of[ip], reason) for ip, _name, reason in shared)
+    desired = {name: ip for ip, name in decided}
+    source_by_name = {name: source_by_ip[ip] for ip, name in decided}
     return desired, source_by_name, skipped
 
 
@@ -1089,11 +1194,13 @@ def _pihole_fetch_remote(target, sid):
         config = parsed.get("config")
         dns = config.get("dns") if isinstance(config, dict) else None
         lines = dns.get("hosts") if isinstance(dns, dict) else None
-    if not isinstance(lines, list):
+    # (1.3.1, CY) every entry of the list is text. A line that is text and that Jen's format does not parse is a foreign record and is left
+    # alone; an entry that is no text at all is not the list of a Pi-hole.
+    if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
         raise _SyncError(_NOT_THE_LIST.format(server="Pi-hole"))
     out = set()
     for line in lines:
-        parsed_line = parse_pihole_hosts_line(line) if isinstance(line, str) else None
+        parsed_line = parse_pihole_hosts_line(line)
         if parsed_line:
             ip, name = parsed_line
             out.add((name, ip))
@@ -1153,7 +1260,12 @@ def _adguard_fetch_remote(target):
     # (1.3.0, BU17) The list is a JSON list, and an AdGuard Home that holds no rewrite answers `[]` (measured on v1.0.2, 2026-12-19). Text
     # that is not JSON (a web page: an address with a wrong path or a proxy in front answers 200 with HTML), `null`, an object or anything
     # else is not its list, and is a failed read, never an empty server.
-    if not isinstance(parsed, list) or not all(isinstance(entry, dict) for entry in parsed):
+    # (1.3.1, CY) and every entry of it is a rewrite: an object with a `domain` and an `answer` that are text. A list of objects that are
+    # not rewrites is not its list either, and reads as an empty server only by accident.
+    if not isinstance(parsed, list) or not all(
+        isinstance(entry, dict) and isinstance(entry.get("domain"), str) and isinstance(entry.get("answer"), str)
+        for entry in parsed
+    ):
         raise _SyncError(_NOT_THE_LIST.format(server="AdGuard Home"))
     suffix = f".{target['domain']}"
     out = _RemotePairs()
@@ -1212,7 +1324,8 @@ def _plan_for_target(target, sid=None, session_error=None):
     the operator something and say why; a real sync must not act on it —
     `_sync_one_target` aborts when `remote_error` is set."""
     try:
-        desired, source_by_name, skipped = _desired_for_target(target)
+        a_identity = {}  # (1.3.1) what the AAAA half decides its names with
+        desired, source_by_name, skipped = _desired_for_target(target, a_identity)
     except _SourceFailed as failed:
         # (1.2.0) nothing is planned from a source that could not be read; a sync stops on `remote_error`, a Preview shows it
         # (1.3.0, BU2) and the sentence names the source
@@ -1242,7 +1355,7 @@ def _plan_for_target(target, sid=None, session_error=None):
     v6 = None
     if target.get("publish_ipv6") or ledger6:
         try:
-            v6 = _desired6_plan_inputs(target, ledger6)
+            v6 = _desired6_plan_inputs(target, ledger6, a_identity)
         except _SourceFailed as failed:
             nothing = {"add": [], "update": [], "remove": [], "present": []}
             return nothing, {}, {}, {}, [], source_failed_text(str(failed))
@@ -1272,7 +1385,7 @@ def _plan_for_target(target, sid=None, session_error=None):
     return plan, desired, source_by_name, ledger, skipped, remote_error
 
 
-def _desired6_plan_inputs(target, ledger6):
+def _desired6_plan_inputs(target, ledger6, a_identity=None):
     """(1.3.0) What the AAAA half of a plan needs: `{"planned": bool, "desired", "source_by_name", "skipped", "note"}`.
 
     The switch on and IPv6 on in Jen: the IPv6 sources are read and the AAAA records wanted are planned. The switch on and IPv6 off in
@@ -1282,7 +1395,7 @@ def _desired6_plan_inputs(target, ledger6):
     if target.get("publish_ipv6"):
         if not _ipv6_enabled():
             return {"planned": False, "desired": {}, "source_by_name": {}, "skipped": [], "note": _IPV6_OFF_NOTE}
-        desired, source_by_name, skipped = _desired6_for_target(target)
+        desired, source_by_name, skipped = _desired6_for_target(target, a_identity)
         return {"planned": True, "desired": desired, "source_by_name": source_by_name, "skipped": skipped, "note": ""}
     return {"planned": bool(ledger6), "desired": {}, "source_by_name": {}, "skipped": [], "note": ""}
 
@@ -2003,7 +2116,7 @@ def toggle_ipv6(target_id):
     """(1.3.0) Turn "Publish IPv6 (AAAA) records" on or off for one DNS server. Judged exactly as the enable switch is (the server must
     be one the caller may see and manage). On needs IPv6 on in Jen. Turning it on clears the preview: the next sync would write
     records the operator has not seen, so the server is previewed again before it syncs. Off needs nothing: the AAAA records Jen wrote
-    are removed at the next sync."""
+    are removed at the next sync. (1.3.1) The form says which state it wants (`publish_ipv6` 1 or 0)."""
     row = _reachable_target(target_id)
     if row is None:
         flash("DNS server not found.", "error")
@@ -2011,7 +2124,17 @@ def toggle_ipv6(target_id):
     if not target_manageable(_target_subnets(row), _can):
         flash("That DNS server covers subnets you cannot access, so you cannot change it.", "error")
         return redirect(url_for("dns_sync.index"))
-    turning_on = not row.get("publish_ipv6")
+    # (1.3.1) the form posts the state its button was drawn to produce. A click from a page that is stale, or a post with no field, changes
+    # nothing: what the click meant is already so, or is not known, and a toggle that flipped the row as it is now would undo it.
+    wanted = request.form.get("publish_ipv6")
+    current = 1 if row.get("publish_ipv6") else 0
+    if wanted not in ("0", "1") or int(wanted) == current:
+        flash(
+            "AAAA records are already " + ("on" if current else "off") + " for this DNS server; nothing was changed.",
+            "info",
+        )
+        return redirect(url_for("dns_sync.index"))
+    turning_on = wanted == "1"
     if turning_on and not _ipv6_is_on():
         flash("IPv6 is off in Jen, so AAAA records cannot be turned on.", "error")
         return redirect(url_for("dns_sync.index"))

@@ -1,5 +1,29 @@
 # Local DNS Sync Plugin — Changelog
 
+## [1.3.1] - 2026-12-20
+
+One name now belongs to one client in both address families. 1.3.0 decided a name that two clients send once for the A records and once, apart, for the AAAA records, so with "Publish IPv6 (AAAA) records" on, a name could carry one client's A record and another client's AAAA record. The AAAA switch's button no longer flips a switch from a page that is out of date, a list entry that is not a rewrite is a failed read, and a phone shows the AAAA mark. With the switch off, DNS Sync still sends a server the same requests 1.2.1 did. `requires_jen` (7.4.0), `plugin_api` (3) and `kea_stores` are unchanged and there is no migration. Update Jen to 7.4.0-beta.2 or later first: the version check cannot tell a 7.4.0-beta.1 install, which has no IPv6 reads for this plugin, from a later one.
+
+### Fixed: a name two clients send is one client's records in both families (R4)
+
+A DNS server that has the AAAA switch on decides each name once, for the A and the AAAA records together. An address is matched to a client by its hardware address, never by a MAC read out of a DUID: a lease or a reservation by hardware address gives one, and so does an IPv6 lease whose hardware address kea-dhcp6 captured. An AAAA record whose client is the client of an A record of that name takes that A record's name, `nas-2` as well as `nas`. An address that cannot be matched keeps the bare name only when nobody else could be meant by it: one A address at most, one AAAA address, and no two different hardware addresses known. In every other case the address is skipped with a reason, which Preview shows, and it is never suffixed on its own. The A records are decided as before, so a name is never taken from a client that had it. A client whose name is not shared is untouched.
+
+A server that has the switch on can lose AAAA records it published under 1.3.0: one that is now skipped is removed, through the ledger like any record Jen wrote, at the next sync. A client with a shared name and no known hardware address has no AAAA record until the sharing ends; a missing record, never another client's.
+
+### Fixed: the AAAA switch from a page that is out of date (R8)
+
+The button's form now says which state it was drawn to produce. A click from a page that is out of date, or a post that names no state, changes nothing and says "already on" or "already off", where 1.3.0 flipped the switch as it stood and could turn off a switch someone had just turned on, removing its records.
+
+### Fixed: a list that is not a list of rewrites is a failed read (CY)
+
+AdGuard Home's list is read as a list of rewrites. An entry with no `domain` or no `answer`, or one that is not text, makes the read fail ("answered, but not with its list of local DNS records, so nothing was changed"), where `[{"domain": "x.lan"}]` read as an empty server and the sync wrote Jen's records again. A Pi-hole `hosts` list with an entry that is not text fails the same way. A line of text that Jen's format does not parse is still a record that is not Jen's and is left alone.
+
+### Fixed: a phone shows that AAAA is on (DD)
+
+On a narrow screen a DNS server's card now carries the line of its sources, "leases, reservations, AAAA", and the note that IPv6 is off in Jen, where it showed the name, "Needs preview" and the buttons only.
+
+This version needs Jen 7.4.0.
+
 ## [1.3.0] - 2026-12-19
 
 DNS Sync can now write AAAA records for IPv6 addresses, one switch per DNS server and off until you turn it on. It also says which source a stopped sync could not read, refuses to take a 200 answer that is not a server's list for an empty server, and reports a ledger write that failed instead of logging it. With the switch off, DNS Sync sends a server the same requests 1.2.1 did. This version needs Jen 7.4.0 (`requires_jen`), `plugin_api` (3) and `kea_stores` are unchanged, and there are five new migrations (3 to 7), each one plain statement.

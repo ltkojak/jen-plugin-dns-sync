@@ -75,7 +75,7 @@
             {% else %}<span class="muted">{{ icon("circle") }} Paused</span>{% endif %}
             {% if r.last_error %}<span class="bad small" title="{{ r.last_error }}">{{ icon("triangle-alert") }}</span>{% endif %}
         </td>
-        <td data-m="hide" class="small">{{ r.sources.replace(',', ', ') }}{% if r.publish_ipv6 %}, AAAA{% endif %}
+        <td data-m="third" class="small">{{ r.sources.replace(',', ', ') }}{% if r.publish_ipv6 %}, AAAA{% endif %}
             {% if r.publish_ipv6 and not ipv6_on %}<div class="muted">{{ ipv6_off_note }}</div>{% endif %}</td>
         <td data-m="hide">
             <a href="#" class="ds-records-link" data-id="{{ r.id }}" data-name="{{ r.name }}">{{ r.record_count }}</a>
@@ -89,6 +89,7 @@
                 {% if ipv6_on or r.publish_ipv6 %}
                 <form method="POST" action="{{ url_for('dns_sync.toggle_ipv6', target_id=r.id) }}" class="contents">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="publish_ipv6" value="{{ 0 if r.publish_ipv6 else 1 }}">
                     <button type="submit" class="btn btn-sm btn-secondary" title="{{ 'Stop publishing IPv6 (AAAA) records' if r.publish_ipv6 else 'Publish IPv6 (AAAA) records' }}" aria-label="{{ 'Stop publishing IPv6 (AAAA) records' if r.publish_ipv6 else 'Publish IPv6 (AAAA) records' }}">
                         {{ icon("network") }}
                     </button>

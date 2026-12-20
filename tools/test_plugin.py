@@ -339,6 +339,36 @@ def ipv6_checks():
         "pick_candidates6: two clients with one name are two candidates (the name rules suffix the second)",
     )
 
+    # pick_candidates6 reports the hardware addresses of its entries through `macs`; the entries and the return are 1.3.0's
+    pm = {}
+    p.pick_candidates6(
+        [lease("fd00:1::60", "cam", duid="FF01", mac="AABBCCDDEEFF"), lease("fd00:1::61", "nomac", duid="FF02")],
+        [
+            reservation(["fd00:1::62"], "byduid", ident="AB0102", ident_type=1),
+            reservation(["fd00:1::63"], "bymac", ident="112233445566", ident_type=0),
+            reservation(["fd00:1::64"], "linked", ident="FF03", ident_type=1),
+        ],
+        {1},
+        m6,
+        pm,
+    )
+    check(
+        pm == {"fd00:1::60": "AABBCCDDEEFF", "fd00:1::63": "112233445566"},
+        f"pick_candidates6 (1.3.1): macs holds a captured hardware address and a reservation by hardware address, never one read from a DUID (got {pm})",
+    )
+    pm = {}
+    p.pick_candidates6(
+        [lease("fd00:1::70", "linked", duid="FF03", mac="AABBCCDDEE01")],
+        [reservation(["fd00:1::71"], "linked", ident="FF03", ident_type=1)],
+        {1},
+        m6,
+        pm,
+    )
+    check(
+        pm == {"fd00:1::71": "AABBCCDDEE01"},
+        f"pick_candidates6 (1.3.1): a reservation of a DUID takes the hardware address Kea captured on the lease it stands for (got {pm})",
+    )
+
     # ── the plan of both families ──────────────────────────────────────────────
     reads = []
     ipv6_on = {"value": True}
@@ -668,6 +698,8 @@ def ipv6_checks():
         ("config with no dns", {"config": {}}),
         ("dns with no hosts", {"config": {"dns": {}}}),
         ("hosts that is not a list", {"config": {"dns": {"hosts": "10.0.0.5 nas"}}}),
+        ("a host that is no text (1.3.1)", {"config": {"dns": {"hosts": ["10.0.0.5 nas", 7]}}}),
+        ("a host that is a null (1.3.1)", {"config": {"dns": {"hosts": [None]}}}),
     )
     for label, body in bodies_pihole:
         r._http_call = lambda method, url, body=body, **kw: (200, body)
@@ -686,11 +718,11 @@ def ipv6_checks():
     )
     r._http_call = lambda method, url, **kw: (
         200,
-        {"config": {"dns": {"hosts": ["10.0.0.5 nas", "FD00::5 nas", 7, "junk"]}}},
+        {"config": {"dns": {"hosts": ["10.0.0.5 nas", "FD00::5 nas", "junk"]}}},
     )
     check(
         r._pihole_fetch_remote(ph, None) == {("nas", "10.0.0.5"), ("nas", "fd00::5")},
-        "_pihole_fetch_remote (1.3.0): an IPv6 line is a pair in the compressed form; a line that is no text is skipped",
+        "_pihole_fetch_remote (1.3.0): an IPv6 line is a pair in the compressed form; a line of text that is no record is left alone (a foreign one)",
     )
     bodies_adguard = (
         ("a login page (not JSON)", r.NOT_JSON),
@@ -699,6 +731,14 @@ def ipv6_checks():
         ("a string", "ok"),
         ("a list of text", ["nas.lan"]),
         ("a list with a number", [{"domain": "nas.lan", "answer": "10.0.0.5"}, 3]),
+        ("an entry with no answer (1.3.1)", [{"domain": "x.lan"}]),
+        ("an entry with no domain (1.3.1)", [{"answer": "10.0.0.5"}]),
+        ("an answer that is no text (1.3.1)", [{"domain": "x.lan", "answer": 5}]),
+        ("a domain that is no text (1.3.1)", [{"domain": None, "answer": "10.0.0.5"}]),
+        (
+            "one good entry and one with no answer (1.3.1)",
+            [{"domain": "nas.lan", "answer": "10.0.0.5"}, {"domain": "x.lan"}],
+        ),
     )
     for label, body in bodies_adguard:
         r._http_call = lambda method, url, body=body, **kw: (200, body)
@@ -777,6 +817,7 @@ def ipv6_checks():
     t._get_db = lambda: fdb
     t._ipv6_enabled = lambda: False
     t.current_user.role = "admin"
+    t.request = types.SimpleNamespace(form=_Form({"publish_ipv6": "1"}), args={})
     t.toggle_ipv6(3)
     check(
         fdb.statements == [] and any("IPv6 is off in Jen" in m for _c, m in saved),
@@ -784,6 +825,7 @@ def ipv6_checks():
     )
     saved.clear()
     t._ipv6_enabled = lambda: True
+    t.request = types.SimpleNamespace(form=_Form({"publish_ipv6": "1"}), args={})
     t.toggle_ipv6(3)
     check(
         [(s[0], s[2]) for s in fdb.statements] == [("UPDATE", (3,))]
@@ -797,6 +839,7 @@ def ipv6_checks():
     fdb = FakeDBLite()
     t._get_db = lambda: fdb
     t._ipv6_enabled = lambda: False
+    t.request = types.SimpleNamespace(form=_Form({"publish_ipv6": "0"}), args={})
     t.toggle_ipv6(3)
     check(
         "publish_ipv6=0" in fdb.statements[0][1]
@@ -804,10 +847,31 @@ def ipv6_checks():
         and ("touched", 3) in saved,
         f"toggle_ipv6: turning it OFF needs no IPv6 in Jen, keeps the preview and asks for a sync that removes the AAAA records (got {fdb.statements}, {saved})",
     )
+    # (1.3.1, R8) a click from a stale page: the form asks for the state the row is in already, or says nothing, and nothing is changed
+    for label, field, now in (
+        ("the page drew ON (switch on) but the row is on already", {"publish_ipv6": "1"}, 1),
+        ("the page drew OFF but the row is off already", {"publish_ipv6": "0"}, 0),
+        ("a post with no field", {}, 1),
+        ("a post with a field that is neither 0 nor 1", {"publish_ipv6": "yes"}, 0),
+    ):
+        saved.clear()
+        row["publish_ipv6"] = now
+        fdb = FakeDBLite()
+        t._get_db = lambda fdb=fdb: fdb
+        t._ipv6_enabled = lambda: True
+        t.request = types.SimpleNamespace(form=_Form(field), args={})
+        t.toggle_ipv6(3)
+        check(
+            fdb.statements == []
+            and not any(x[0] == "touched" for x in saved)
+            and any("nothing was changed" in m for _c, m in saved),
+            f"toggle_ipv6 (1.3.1): {label}: nothing is written, nothing is removed, and it says so (got {fdb.statements}, {saved})",
+        )
     saved.clear()
     fdb = FakeDBLite()
     t._get_db = lambda: fdb
     t._can = lambda sid: sid is not None and sid == 2
+    t.request = types.SimpleNamespace(form=_Form({"publish_ipv6": "1"}), args={})
     t.toggle_ipv6(3)
     check(
         fdb.statements == [] and any("not found" in m for _c, m in saved),
@@ -936,6 +1000,69 @@ def main():
     )
     no_collision = p.dedupe_names([("10.0.0.1", "a"), ("10.0.0.2", "b")])
     check(no_collision == [("10.0.0.1", "a"), ("10.0.0.2", "b")], "dedupe_names: no collision leaves names untouched")
+
+    # ── (1.3.1, R4) decide_aaaa_names: one name is one client, for both families ──
+    two_a = [("10.0.0.5", "nas"), ("10.0.0.9", "nas")]  # nas -> .5, nas-2 -> .9
+    two_a_macs = {"10.0.0.5": "BB0000000002", "10.0.0.9": "AA0000000001"}
+    got, skip = p.decide_aaaa_names(two_a, two_a_macs, [("2001:db8::9", "nas")], {})
+    check(
+        got == [] and [s[0] for s in skip] == ["2001:db8::9"] and "shared by more than one client" in skip[0][2],
+        f"decide_aaaa_names: a name two clients send and an AAAA with no known client is skipped with the reason (got {got}, {skip})",
+    )
+    got, skip = p.decide_aaaa_names(two_a, two_a_macs, [("2001:db8::9", "nas")], {"2001:db8::9": "AA0000000001"})
+    check(
+        got == [("2001:db8::9", "nas-2")] and skip == [],
+        f"decide_aaaa_names: an AAAA whose MAC is the MAC of an A takes that A record's final name (got {got}, {skip})",
+    )
+    got, skip = p.decide_aaaa_names(two_a, two_a_macs, [("2001:db8::9", "nas")], {"2001:db8::9": "bb:00:00:00:00:02"})
+    check(
+        got == [("2001:db8::9", "nas")] and skip == [],
+        f"decide_aaaa_names: the MAC is compared without separators or case, and the lowest A keeps the bare name (got {got})",
+    )
+    got, skip = p.decide_aaaa_names([("10.0.0.5", "nas")], {}, [("2001:db8::5", "nas")], {})
+    check(
+        got == [("2001:db8::5", "nas")] and skip == [],
+        f"decide_aaaa_names: one A, one AAAA, no MACs is the uncontested case and keeps the bare name as 1.3.0 did (got {got})",
+    )
+    got, skip = p.decide_aaaa_names(
+        [("10.0.0.5", "nas")], {"10.0.0.5": "BB0000000002"}, [("2001:db8::9", "nas")], {"2001:db8::9": "AA0000000001"}
+    )
+    check(
+        got == [] and len(skip) == 1,
+        f"decide_aaaa_names: one A of one MAC and one AAAA of another is two clients: skipped (got {got}, {skip})",
+    )
+    got, skip = p.decide_aaaa_names([("10.0.0.5", "nas")], {"10.0.0.5": "BB0000000002"}, [("2001:db8::9", "nas")], {})
+    check(
+        got == [("2001:db8::9", "nas")] and skip == [],
+        "decide_aaaa_names: only one MAC known is not two different MACs",
+    )
+    got, skip = p.decide_aaaa_names([], {}, [("2001:db8::1", "solo")], {})
+    check(
+        got == [("2001:db8::1", "solo")] and skip == [],
+        "decide_aaaa_names: a client with an AAAA and no A keeps its name",
+    )
+    got, skip = p.decide_aaaa_names([], {}, [("2001:db8::1", "twin"), ("2001:db8::2", "twin")], {})
+    check(
+        got == [] and len(skip) == 2,
+        f"decide_aaaa_names: two AAAA of one name with no A and no MAC are never suffixed on their own (got {got}, {skip})",
+    )
+    got, skip = p.decide_aaaa_names(
+        [("10.0.0.5", "cam")],
+        {"10.0.0.5": "AA0000000001"},
+        [("2001:db8::7", "cam"), ("2001:db8::3", "cam")],
+        {"2001:db8::7": "AA0000000001", "2001:db8::3": "AA0000000001"},
+    )
+    check(
+        got == [("2001:db8::3", "cam")] and [s[0] for s in skip] == ["2001:db8::7"],
+        f"decide_aaaa_names: two AAAA of one client under one name: the lowest is the record, the other is skipped (got {got}, {skip})",
+    )
+    got, skip = p.decide_aaaa_names(
+        [("10.0.0.5", "a"), ("10.0.0.6", "b")], {}, [("2001:db8::5", "a"), ("2001:db8::6", "b")], {}
+    )
+    check(
+        got == [("2001:db8::5", "a"), ("2001:db8::6", "b")] and skip == [],
+        "decide_aaaa_names: names that are not shared are untouched",
+    )
 
     # ── build_desired: source priority reservation > lease > ipam ───────────
     desired = p.build_desired(
@@ -1359,7 +1486,7 @@ def main():
         "domain": "lan",
     }
     p._get_db = lambda: FakeDB([target])
-    p._desired_for_target = lambda t: ({"a": "10.0.0.1"}, {"a": "lease"}, [])
+    p._desired_for_target = lambda t, identity=None: ({"a": "10.0.0.1"}, {"a": "lease"}, [])
     p._ledger_for_target = lambda tid: ({}, [])
     applied, recorded, alerted = [], [], []
 
@@ -1696,10 +1823,10 @@ def main():
     check(
         rows
         == [
-            {"ip": "10.0.0.5", "hostname": "nas", "subnet_id": 1},
-            {"ip": "10.0.1.7", "hostname": "cam", "subnet_id": 2},
+            {"ip": "10.0.0.5", "hostname": "nas", "subnet_id": 1, "mac": "AABBCCDDEEFF"},
+            {"ip": "10.0.1.7", "hostname": "cam", "subnet_id": 2, "mac": ""},
         ],
-        f"_leases_for_subnets: a lease with a hostname is kept, one without is dropped, rows carry ip/hostname/subnet_id only (got {rows})",
+        f"_leases_for_subnets: a lease with a hostname is kept, one without is dropped, rows carry ip/hostname/subnet_id and (1.3.1) its MAC (got {rows})",
     )
     check(q._leases_for_subnets([]) == [] and asked == [1, 2], "_leases_for_subnets: no subnets asks nothing")
 
@@ -1729,10 +1856,10 @@ def main():
     check(
         rows
         == [
-            {"ip": "10.0.0.20", "hostname": "printer", "subnet_id": 1},
-            {"ip": "10.0.1.24", "hostname": "tv", "subnet_id": 2},
+            {"ip": "10.0.0.20", "hostname": "printer", "subnet_id": 1, "mac": "AA"},
+            {"ip": "10.0.1.24", "hostname": "tv", "subnet_id": 2, "mac": ""},
         ],
-        f"_reservations_for_subnets: dropped: no address, no hostname, a subnet not asked for, a global one; kept the rest (got {rows})",
+        f"_reservations_for_subnets: dropped: no address, no hostname, a subnet not asked for, a global one; kept the rest; the MAC only of a hardware-address reservation (got {rows})",
     )
     check(q._reservations_for_subnets([]) == [], "_reservations_for_subnets: no subnets gives []")
     q._reservations4 = boom
@@ -1741,6 +1868,55 @@ def main():
     except q._SourceFailed:
         got = "raised"
     check(got == "raised", f"_reservations_for_subnets: a raising wrapper is _SourceFailed, never [] (got {got})")
+    # (1.3.1, R4) the two halves of one server decide a name together: two clients send `nas`, only one of them has an AAAA
+    w = load_plugin()
+    w._leases4_of_subnet = lambda sid: [
+        {"ip": "10.0.0.5", "hostname": "nas", "mac_hex": "BB0000000002", "subnet_id": 1},
+        {"ip": "10.0.0.9", "hostname": "nas", "mac_hex": "AA0000000001", "subnet_id": 1},
+    ]
+    w._reservations4 = list
+    w._subnet6_map = lambda: {1: {"paired_subnet4_id": 1}}
+    w._reservations6 = list
+    six = {"mac_hex": "", "duid_hex": "DD01"}
+    w._leases6 = lambda: [
+        {
+            "address": "2001:db8::9",
+            "lease_type": "IA_NA",
+            "hostname": "nas",
+            "subnet_id": 1,
+            "prefix_len": 128,
+            "iaid": 1,
+            **six,
+        }
+    ]
+    target6 = {"id": 4, "subnet_ids": "[1]", "sources": "leases", "domain": "lan", "publish_ipv6": 1}
+    identity = {}
+    desired4, _src4, _sk4 = w._desired_for_target(target6, identity)
+    desired6, _src6, skipped6 = w._desired6_for_target(target6, identity)
+    check(
+        desired4 == {"nas": "10.0.0.5", "nas-2": "10.0.0.9"}
+        and desired6 == {}
+        and len(skipped6) == 1
+        and "more than one client" in skipped6[0][2],
+        f"_desired6_for_target (1.3.1): an AAAA that cannot be matched to either client of a shared name is skipped with the reason (got {desired6}, {skipped6})",
+    )
+    w._leases6 = lambda: [
+        {
+            "address": "2001:db8::9",
+            "lease_type": "IA_NA",
+            "hostname": "nas",
+            "subnet_id": 1,
+            "prefix_len": 128,
+            "iaid": 1,
+            "duid_hex": "DD01",
+            "mac_hex": "AA0000000001",
+        }
+    ]
+    desired6, src6, skipped6 = w._desired6_for_target(target6)  # no identity given: read here
+    check(
+        desired6 == {"nas-2": "2001:db8::9"} and src6 == {"nas-2": "lease"} and skipped6 == [],
+        f"_desired6_for_target (1.3.1): an AAAA whose captured MAC is the A's takes that A's name, nas-2 (got {desired6}, {skipped6})",
+    )
     # the planner removes every record of Jen's that is not desired: a source that could not be read plans NOTHING
     q._ledger_for_target = lambda target_id: ({"printer.lan": "10.0.0.20"}, [])
     q._fetch_remote = lambda target, sid: {("printer.lan", "10.0.0.20")}
@@ -1961,7 +2137,7 @@ def main():
         f"plan_sync (BF10): nothing is added beside a record that is switched off (got {held})",
     )
     target_row = {"id": 4, "url": "http://ag", "domain": "lan", "kind": "adguard", "allow_self_signed": 0}
-    d._desired_for_target = lambda target: (
+    d._desired_for_target = lambda target, identity=None: (
         {"nas": "10.0.0.5", "tv": "10.0.0.9"},
         {"nas": "leases", "tv": "leases"},
         [],
@@ -2002,6 +2178,20 @@ def main():
         "section('Remove', d.removals || d.remove" in dns_page
         and "On the server but switched off there, left alone" in dns_page,
         "index.html: Preview prints the address beside each removal and lists switched-off records on their own",
+    )
+    import re as _re2
+
+    toggle_form = _re2.search(r"<form[^>]*toggle_ipv6.*?</form>", dns_page, _re2.S)
+    check(
+        toggle_form is not None
+        and '<input type="hidden" name="publish_ipv6" value="{{ 0 if r.publish_ipv6 else 1 }}">'
+        in toggle_form.group(0),
+        "index.html (1.3.1, R8): the AAAA switch's form posts the state its button was drawn to produce",
+    )
+    aaaa_cell = _re2.search(r'<td data-m="(\w+)"[^>]*>[^<]*\{% if r\.publish_ipv6 %\}, AAAA', dns_page)
+    check(
+        aaaa_cell is not None and aaaa_cell.group(1) == "third",
+        "index.html (1.3.1, DD): the cell that says AAAA is one the phone card keeps (data-m third), not one it hides",
     )
 
     # ── 1.1.6 (V52): what DNS Sync writes to is a DNS server in every sentence a person reads ────────────────────────

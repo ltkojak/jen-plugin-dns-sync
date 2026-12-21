@@ -250,27 +250,29 @@ def normalize_name(raw):
 
 
 def dedupe_names(candidates):
-    """Pure: [(ip, name)] -> [(ip, name)] with same-name collisions
-    across DIFFERENT ips suffixed -2, -3, ... deterministically by
-    ascending IP order (the lowest IP keeps the bare name). Candidates
-    that already share both ip and name are left as plain duplicates —
-    callers building from a dict never produce those."""
+    """Pure: [(ip, name)] -> [(ip, name)] with same-name collisions across DIFFERENT ips suffixed -2, -3, ... deterministically.
+    Candidates that already share both ip and name are left as plain duplicates; callers building from a dict never produce those.
+
+    The rule (1.3.2): the lowest ip of a name (ascending, as numbers) keeps the bare name, as before. Every other ip of that name gets
+    `name-N` for the smallest N from 2 up that is free. A name is not free when it is the bare name some candidate typed (a client that
+    typed `nas-2` keeps `nas-2`) or a final name already given to another ip. Names are taken in sorted order so the answer does not depend
+    on the order of the input. So `nas`, `nas`, `nas-2` gives `nas`, `nas-3`, `nas-2`, and with no such typed name it is `nas`, `nas-2`,
+    `nas-3` as in every release before. 1.3.1 and earlier gave `nas-2` to two ips in that case."""
     by_name: dict[str, list[str]] = {}
     for ip, name in candidates:
         by_name.setdefault(name, []).append(ip)
+    taken = set(by_name)  # every typed name is its first holder's final name
     suffix_for = {}
-    for name, ips in by_name.items():
-        if len(set(ips)) <= 1:
-            continue
-        ordered = sorted(set(ips), key=lambda s: ipaddress.ip_address(s))
-        for i, ip in enumerate(ordered):
-            if i > 0:
-                suffix_for[(name, ip)] = i + 1
-    out = []
-    for ip, name in candidates:
-        suf = suffix_for.get((name, ip))
-        out.append((ip, f"{name}-{suf}" if suf else name))
-    return out
+    for name in sorted(by_name):
+        ordered = sorted(set(by_name[name]), key=lambda s: ipaddress.ip_address(s))
+        n = 2
+        for ip in ordered[1:]:
+            while f"{name}-{n}" in taken:
+                n += 1
+            taken.add(f"{name}-{n}")
+            suffix_for[(name, ip)] = f"{name}-{n}"
+            n += 1
+    return [(ip, suffix_for.get((name, ip), name)) for ip, name in candidates]
 
 
 def build_desired(sources_enabled, leases, reservations, ipam_entries):
@@ -324,14 +326,31 @@ def _mac_key(value):
     return "".join(ch for ch in str(value or "").upper() if ch in "0123456789ABCDEF")
 
 
+def duid_mac(duid_hex):
+    """Pure: (1.3.2) the hardware address a DUID-LL (type 3) or a DUID-LLT (type 1) carries, for an Ethernet link layer and a
+    six-byte address, as 12 capital hex digits; "" for every other DUID (a DUID-EN, a DUID-UUID, a short or odd one)."""
+    text = (duid_hex or "").strip().upper()
+    if len(text) % 2 or any(ch not in "0123456789ABCDEF" for ch in text):
+        return ""
+    if text.startswith("0003") and len(text) == 4 + 4 + 12 and text[4:8] == "0001":
+        return text[8:]
+    if text.startswith("0001") and len(text) == 4 + 4 + 8 + 12 and text[4:8] == "0001":
+        return text[16:]
+    return ""
+
+
 def decide_aaaa_names(a_pairs, a_macs, v6_pairs, v6_macs):
     """Pure: (1.3.1) the AAAA names, decided with the A half so that one name is one client. `a_pairs` and `v6_pairs` are `[(ip, normalized
     name)]`, `a_macs` and `v6_macs` `{ip: MAC}` for the candidates whose client's hardware address is known (a MAC is never read out of a
     DUID). The A half is what `dedupe_names` makes of `a_pairs`, as before. An AAAA address whose MAC is the MAC of an A candidate of that
     name takes that A record's final name (`nas-2` too). One that cannot be matched keeps the bare name only when nobody else could be meant
     by it: at most one A address, one AAAA address, and no two different known MACs. Otherwise it is skipped with a reason, never suffixed
-    on its own. Returns `([(ipv6, final name)], [(ipv6, name, reason)])`."""
+    on its own. (1.3.2) The same holds for the FINAL names: an AAAA address that matched no A candidate of its own name, and whose name is
+    the final name the A half gave to another client (a suffix, `nasr-2`), is skipped unless its MAC is that client's. Returns `([(ipv6, final name)], [(ipv6, name, reason)])`."""
     a_final = {ip: name for (ip, _base), (_ip, name) in zip(a_pairs, dedupe_names(a_pairs), strict=True)}
+    a_by_final = {}  # (1.3.2) the A addresses that END UP with each final name
+    for a_ip, a_name in a_final.items():
+        a_by_final.setdefault(a_name, set()).add(a_ip)
     a_by_name, v6_by_name = {}, {}
     for ip, name in a_pairs:
         a_by_name.setdefault(name, set()).add(ip)
@@ -341,10 +360,12 @@ def decide_aaaa_names(a_pairs, a_macs, v6_pairs, v6_macs):
     for ip, name in sorted(v6_pairs, key=lambda pair: ipaddress.ip_address(pair[0])):
         mac = _mac_key(v6_macs.get(ip))
         held = sorted(a_by_name.get(name, ()), key=ipaddress.ip_address)
-        mine = [a for a in held if mac and _mac_key(a_macs.get(a)) == mac]
+        # (1.3.2) an A address that ended with this name by a suffix typed by another client (`nasr-2`) is not "of this name"
+        owners = sorted(a_by_final.get(name, set()) - set(held), key=ipaddress.ip_address)
+        mine = [a for a in held + owners if mac and _mac_key(a_macs.get(a)) == mac]
         if mine:
             final = a_final[mine[0]]
-        elif (
+        elif owners or (
             len(held) > 1
             or len(v6_by_name[name]) > 1
             or any(mac and _mac_key(a_macs.get(a)) not in ("", mac) for a in held)
@@ -844,7 +865,8 @@ def pick_candidates6(leases, reservations, wanted, subnet6_map, macs=None):
 
     (1.3.1) `macs`, when a dict is given, is filled with `{ip: MAC}` for each entry returned whose client's hardware address is known: a
     lease's, when kea-dhcp6 captured it, and a reservation's, when it is by hardware address (or when a lease of the client that holds it
-    carries one). A MAC is never read out of a DUID. The entries themselves are as in 1.3.0."""
+    carries one). (1.3.2) A lease with no captured hardware address has the one its DUID-LL or DUID-LLT carries (`duid_mac`); a DUID-EN
+    or DUID-UUID gives none, and a captured hardware address always wins over the DUID's. The entries themselves are as in 1.3.0."""
     wanted = {int(v) for v in wanted}
     macs = {} if macs is None else macs
     res_entries, res_links, res_by_link = [], {}, {}
@@ -874,7 +896,8 @@ def pick_candidates6(leases, reservations, wanted, subnet6_map, macs=None):
             continue
         address = ipaddress.IPv6Address(str(row["address"]).strip())
         duid = (row.get("duid_hex") or "").upper()
-        mac = (row.get("mac_hex") or "").upper()
+        # (1.3.2) the hardware address kea-dhcp6 captured wins; with none, the one a DUID-LL or DUID-LLT carries
+        mac = (row.get("mac_hex") or "").upper() or duid_mac(duid)
         name_key = _lease_name_key(row["hostname"])
         # a lease with no DUID is its own client
         client = duid or f"address:{address.compressed}"

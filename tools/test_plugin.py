@@ -970,6 +970,157 @@ def run_sync_with(z, target_row):
 EXPECT_ADGUARD_NULL = "error"
 
 
+def final_names_checks():
+    """(1.3.2, DO) One name is one client, asserted over the FINAL names (a suffixed `nasr-2` too), not only the bare ones: the
+    named cases of the pass on 1.3.1, the DUID's hardware address, and a property over generated worlds."""
+    import random
+
+    p = load_plugin()
+
+    # the pass's case: A `nasr`=X, `nasr-2`=Y; an IPv6-only client literally named `nasr-2`
+    a_pairs = [("10.0.0.21", "nasr"), ("10.0.0.22", "nasr")]
+    a_macs = {"10.0.0.21": "0200000000A1", "10.0.0.22": "0200000000B2"}
+    got, skip = p.decide_aaaa_names(a_pairs, a_macs, [("2001:db8::22", "nasr-2")], {"2001:db8::22": "0200000000C3"})
+    check(
+        got == [] and [s[0] for s in skip] == ["2001:db8::22"] and "shared by more than one client" in skip[0][2],
+        f"decide_aaaa_names (1.3.2): an AAAA literally named like a suffixed A name of another client is skipped (got {got}, {skip})",
+    )
+    got, skip = p.decide_aaaa_names(a_pairs, a_macs, [("2001:db8::22", "nasr-2")], {})
+    check(
+        got == [] and len(skip) == 1,
+        f"decide_aaaa_names (1.3.2): the same with no hardware address known is skipped, it cannot be shown to be the same client (got {got}, {skip})",
+    )
+    got, skip = p.decide_aaaa_names(
+        a_pairs, a_macs, [("2001:db8::22", "nasr-2")], {"2001:db8::22": "02:00:00:00:00:b2"}
+    )
+    check(
+        got == [("2001:db8::22", "nasr-2")] and skip == [],
+        f"decide_aaaa_names (1.3.2): the same name from the client that owns that suffixed A record (same MAC) is kept (got {got}, {skip})",
+    )
+    got, skip = p.decide_aaaa_names(a_pairs, a_macs, [("2001:db8::5", "other-name")], {})
+    check(
+        got == [("2001:db8::5", "other-name")] and skip == [],
+        "decide_aaaa_names (1.3.2): a name no A record ends with is untouched",
+    )
+
+    # the DUID's hardware address: DUID-LL (3) and DUID-LLT (1) carry one, DUID-EN (2) and DUID-UUID (4) none
+    mac = "02AABBCCDDEE"
+    check(
+        p.duid_mac("00030001" + mac) == mac
+        and p.duid_mac("00030001" + mac.lower()) == mac
+        and p.duid_mac("000100012F3C4D5E" + mac) == mac,
+        "duid_mac: a DUID-LL and a DUID-LLT of an Ethernet link layer give the hardware address, in capitals",
+    )
+    check(
+        p.duid_mac("0002000009BFAABBCCDD") == ""
+        and p.duid_mac("00040102030405060708090A0B0C0D0E0F10") == ""
+        and p.duid_mac("00030006" + mac) == ""
+        and p.duid_mac("00030001" + mac[:-2]) == ""
+        and p.duid_mac("") == ""
+        and p.duid_mac(None) == ""
+        and p.duid_mac("0003000" + "1ZZ" + mac) == "",
+        "duid_mac: a DUID-EN, a DUID-UUID, another link layer, a short one, an empty one and junk give none",
+    )
+    m6 = {1: {"paired_subnet4_id": 1}}
+
+    def lease6(addr, duid, mac_hex=""):
+        return {
+            "address": addr,
+            "prefix_len": 128,
+            "lease_type": "IA_NA",
+            "duid_hex": duid,
+            "iaid": 1,
+            "mac_hex": mac_hex,
+            "hostname": "nas",
+            "subnet_id": 1,
+        }
+
+    for label, duid, hw, want in (
+        ("a DUID-LL", "00030001" + mac, "", mac),
+        ("a DUID-LLT", "000100012F3C4D5E" + mac, "", mac),
+        ("a DUID-EN", "0002000009BFAABBCCDD", "", None),
+        ("a DUID-UUID", "00040102030405060708090A0B0C0D0E0F10", "", None),
+        ("a DUID-LL and another captured hardware address", "00030001" + mac, "020000000032", "020000000032"),
+    ):
+        got_macs = {}
+        p.pick_candidates6([lease6("fd00:1::9", duid, hw)], [], {1}, m6, got_macs)
+        check(
+            got_macs.get("fd00:1::9") == want,
+            f"pick_candidates6 (1.3.2): the hardware address of a lease with {label} is {want} (got {got_macs.get('fd00:1::9')})",
+        )
+
+    # the property: over generated worlds, one name is one client in the FINAL names
+    rng = random.Random(1302)
+    names = ["nas", "nas-2", "nas-3", "cam", "tv"]
+    bad = []
+    for world in range(3000):
+        clients = []
+        for index in range(rng.randint(1, 6)):
+            has_mac = rng.random() < 0.6
+            clients.append(
+                {
+                    "mac": f"0200000000{index:02X}" if has_mac else "",
+                    "v4": rng.choice(names) if rng.random() < 0.75 else None,
+                    "v6": rng.choice(names) if rng.random() < 0.75 else None,
+                    "known6": has_mac
+                    and rng.random() < 0.8,  # the AAAA's MAC is known (a lease that captured it, a DUID-LL)
+                    "known4": has_mac and rng.random() < 0.8,
+                    "ip4": f"10.0.0.{10 + index}",
+                    "ip6": f"2001:db8::{10 + index:x}",
+                }
+            )
+        a_pairs = [(c["ip4"], c["v4"]) for c in clients if c["v4"]]
+        a_macs = {c["ip4"]: c["mac"] for c in clients if c["v4"] and c["known4"]}
+        v6_pairs = [(c["ip6"], c["v6"]) for c in clients if c["v6"]]
+        v6_macs = {c["ip6"]: c["mac"] for c in clients if c["v6"] and c["known6"]}
+        got, _skip = p.decide_aaaa_names(a_pairs, a_macs, v6_pairs, v6_macs)
+        a_final = {ip: name for (ip, _b), (_i, name) in zip(a_pairs, p.dedupe_names(a_pairs), strict=True)}
+        if len(set(a_final.values())) != len(a_final):
+            bad.append((world, "the A half gave one final name to two addresses", a_final))
+            continue
+        typed = {name for _ip, name in a_pairs}
+        if any(a_final[ip] != name and a_final[ip] in typed for ip, name in a_pairs):
+            bad.append((world, "a suffixed name took a name another client typed", a_final))
+            continue
+        finals = [name for _ip, name in got]
+        if len(finals) != len(set(finals)):
+            bad.append((world, "an AAAA final name twice", got))
+            continue
+        for ip6, final in got:
+            me = next(c for c in clients if c["ip6"] == ip6)
+            for ip4, a_name in a_final.items():
+                if a_name != final:
+                    continue
+                other = next(c for c in clients if c["ip4"] == ip4)
+                same_mac = bool(me["mac"]) and me["known6"] and other["known4"] and me["mac"] == other["mac"]
+                uncontested = (
+                    other["v4"] == me["v6"]
+                    and sum(1 for pair in a_pairs if pair[1] == me["v6"]) == 1
+                    and sum(1 for pair in v6_pairs if pair[1] == me["v6"]) == 1
+                    and not (me["known6"] and other["known4"] and me["mac"] != other["mac"])
+                )
+                if not (same_mac or uncontested):
+                    bad.append(
+                        (world, f"{ip6} took {final}, the A name of {ip4}, and cannot be shown to be that client", got)
+                    )
+        for c in (
+            clients
+        ):  # a client with one name in both families and both MACs known always gets its own A record's final name
+            if (
+                c["v6"]
+                and c["v6"] == c["v4"]
+                and c["known6"]
+                and c["known4"]
+                and c["mac"]
+                and (c["ip6"], a_final[c["ip4"]]) not in got
+            ):
+                bad.append((world, f"{c['ip6']} did not take its own A record's name {a_final[c['ip4']]}", got))
+    check(
+        not bad,
+        f"decide_aaaa_names (1.3.2): one name is one client over 3000 generated worlds, and the A names are unique and never take a typed name (first failures: {bad[:2]})",
+    )
+
+
 def main():
     p = load_plugin()
 
@@ -1063,6 +1214,49 @@ def main():
         got == [("2001:db8::5", "a"), ("2001:db8::6", "b")] and skip == [],
         "decide_aaaa_names: names that are not shared are untouched",
     )
+    # ── (1.3.2) dedupe_names: a suffix never lands on a name a client typed or one already given ──
+    got = p.dedupe_names([("10.0.0.12", "nas"), ("10.0.0.13", "nas"), ("10.0.0.14", "nas-2")])
+    check(
+        got == [("10.0.0.12", "nas"), ("10.0.0.13", "nas-3"), ("10.0.0.14", "nas-2")],
+        f"dedupe_names (1.3.2): nas, nas, nas-2 gives nas, nas-3, nas-2; the client that typed nas-2 keeps it (got {got})",
+    )
+    got = p.dedupe_names([("10.0.0.30", "x"), ("10.0.0.10", "x"), ("10.0.0.20", "x"), ("10.0.0.15", "x-2")])
+    check(
+        sorted(name for _ip, name in got) == ["x", "x-2", "x-3", "x-4"]
+        and dict(got)["10.0.0.10"] == "x"
+        and dict(got)["10.0.0.15"] == "x-2",
+        f"dedupe_names (1.3.2): the lowest ip keeps the bare name, a typed suffixed name keeps itself, the rest take the next free number (got {got})",
+    )
+    got = p.dedupe_names([("10.0.0.14", "nas-2"), ("10.0.0.13", "nas"), ("10.0.0.12", "nas")])
+    check(
+        got == [("10.0.0.14", "nas-2"), ("10.0.0.13", "nas-3"), ("10.0.0.12", "nas")],
+        f"dedupe_names (1.3.2): the answer does not depend on the order of the input (got {got})",
+    )
+    # an upgrade: a server that holds 1.3.1's duplicate. The A half now wants nas-2 for the client that typed it and nas-3 for the other.
+    desired_new = {
+        name: ip
+        for name, (ip, _s) in p.normalize_desired(
+            {"10.0.0.12": ("nas", "lease"), "10.0.0.13": ("nas", "lease"), "10.0.0.14": ("nas-2", "lease")}
+        )[0].items()
+    }
+    plan = p.plan_sync(
+        desired_new, {"nas": "10.0.0.12", "nas-2": "10.0.0.13"}, {("nas", "10.0.0.12"), ("nas-2", "10.0.0.13")}
+    )
+    check(
+        plan["add"] == [("nas-3", "10.0.0.13")]
+        and plan["update"] == [("nas-2", "10.0.0.14")]
+        and plan["remove"] == []
+        and plan["present"] == [],
+        f"plan_sync (1.3.2): a ledger that holds 1.3.1's `nas-2` of the wrong client has it updated to the client that typed it and the other gets `nas-3` (got {plan})",
+    )
+    plan = p.plan_sync(
+        desired_new, {"nas": "10.0.0.12", "nas-2": "10.0.0.14"}, {("nas", "10.0.0.12"), ("nas-2", "10.0.0.14")}
+    )
+    check(
+        plan["add"] == [("nas-3", "10.0.0.13")] and plan["update"] == [] and plan["remove"] == [],
+        f"plan_sync (1.3.2): a ledger that already holds the typed client's `nas-2` only gains `nas-3` (got {plan})",
+    )
+    final_names_checks()
 
     # ── build_desired: source priority reservation > lease > ipam ───────────
     desired = p.build_desired(

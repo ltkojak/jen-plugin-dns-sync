@@ -1,5 +1,25 @@
 # Local DNS Sync Plugin — Changelog
 
+## [1.3.2] - 2026-12-21
+
+One name is now one client in the FINAL names too, and an IPv6 lease with no captured hardware address can be matched by its DUID. 1.3.1 said "one name is one client" and made it true for the bare name only: when two IPv4 clients both sent `nasr`, the A half named them `nasr` and `nasr-2`, and an IPv6-only client whose own hostname was literally `nasr-2` matched no A record by name, kept `nasr-2`, and got an AAAA record on the name the A half had just given another client. `requires_jen` (7.4.0), `plugin_api` (3) and `kea_stores` are unchanged and there is no migration. Update Jen to 7.4.0-beta.3 or later first.
+
+### Fixed: two clients could get one A name (found with the DO property check)
+
+When two IPv4 clients sent one name and a third client had typed that name with the suffix, `nas`, `nas`, `nas-2`, 1.3.1 and every release before it gave `nas-2` to two addresses, and one of them silently overwrote the other's record. A suffix is now taken only when no client typed it and no address already holds it as its final name: that case is `nas`, `nas-3`, `nas-2`, and the client that typed `nas-2` keeps it. The lowest address of a name keeps the bare name, as before, and names with no such clash are the same as in every earlier release. A server that holds the old record has it updated to the client that typed the name at the next sync, and the other client gets `nas-3`; nothing Jen did not write is touched.
+
+### Fixed: an AAAA named like a suffixed A name of another client (DO)
+
+An AAAA address that matched no A record of its own name, and whose name is a final name the A half gave to a different client, is now skipped with the shared-name reason, which Preview shows, unless its hardware address is that client's. It is never suffixed on its own. A server that published such an AAAA record under 1.3.1 has it removed at the next sync, through the ledger like any record Jen wrote. A name no A record ends with, and a client whose AAAA and A names are the same and are not shared, are untouched. The correction to 1.3.1's sentence: one name is one client, and that holds for `nasr-2` as it does for `nasr`.
+
+### Fixed: an IPv6 lease with no captured hardware address is matched by its DUID (DO)
+
+1.3.1 never read a hardware address out of a DUID, so a lease on which kea-dhcp6 had captured none lost its AAAA record whenever its name was shared, where 1.3.0 had published it. A DUID-LL (type 3) or a DUID-LLT (type 1) of an Ethernet link layer carries the hardware address, and 1.3.2 uses it for the match. A DUID-EN, a DUID-UUID, another link layer and a malformed DUID give none. When the lease has a captured hardware address and the DUID's differs, the captured one wins.
+
+A client with two network cards can use one card's address in its DUID-LL and the other's for IPv4. Where its name is shared, its AAAA is then skipped, as it is for any two hardware addresses that differ: a missing record, never another client's.
+
+This version needs Jen 7.4.0.
+
 ## [1.3.1] - 2026-12-20
 
 One name now belongs to one client in both address families. 1.3.0 decided a name that two clients send once for the A records and once, apart, for the AAAA records, so with "Publish IPv6 (AAAA) records" on, a name could carry one client's A record and another client's AAAA record. The AAAA switch's button no longer flips a switch from a page that is out of date, a list entry that is not a rewrite is a failed read, and a phone shows the AAAA mark. With the switch off, DNS Sync still sends a server the same requests 1.2.1 did. `requires_jen` (7.4.0), `plugin_api` (3) and `kea_stores` are unchanged and there is no migration. Update Jen to 7.4.0-beta.2 or later first: the version check cannot tell a 7.4.0-beta.1 install, which has no IPv6 reads for this plugin, from a later one.

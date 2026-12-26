@@ -2805,6 +2805,112 @@ def main():
         f"_plan_for_target, ipam installed with rows plans their names as before (got {plan}, {why!r})",
     )
 
+    # 1.3.3 - the read of IPAM Lite's entries names its family, and an IPAM Lite before 1.10.0 (no such column) is read as it always was
+    class _NoColumn(Exception):
+        pass
+
+    class _NoColumnErrno(Exception):
+        errno = 1054
+
+    class OldIpamDB(FakeDB):
+        """An IPAM Lite before 1.10.0: a statement that names `family` is refused with `exc`, every other one answers."""
+
+        def __init__(self, exc, selects=None):
+            super().__init__(selects)
+            self.exc = exc
+
+        def execute(self, sql, params=()):
+            super().execute(sql, params)
+            if "family" in sql:
+                raise self.exc
+
+    check(
+        w._is_unknown_column(_NoColumn(1054, "Unknown column 'family' in 'where clause'"))
+        and w._is_unknown_column(_NoColumnErrno())
+        and not w._is_unknown_column(_NoTable(1146, "x"))
+        and not w._is_unknown_column(_PermErr(1142, "x"))
+        and not w._is_unknown_column(Exception()),
+        "_is_unknown_column (1.3.3): 1054 by args[0] or by errno, nothing else",
+    )
+    w = planner_copy({})
+    ipam_db = FakeDB(selects=[[{"ip": "10.0.0.5", "hostname": "nas", "subnet_id": 1}]])
+    w._get_db = lambda: ipam_db
+    rows = w._ipam_for_subnets([1, 2])
+    asked = [s for s in ipam_db.statements if "ipam_static_entries" in s[1]]
+    check(
+        rows == [{"ip": "10.0.0.5", "hostname": "nas", "subnet_id": 1}]
+        and len(asked) == 1
+        and "subnet_kind='kea' AND family=4 AND" in asked[0][1]
+        and asked[0][2] == (1, 2),
+        f"_ipam_for_subnets (1.3.3): with IPAM Lite 1.10.0 the one read asks for family=4 and binds the IPv4 subnet ids (got {asked})",
+    )
+    for label, exc in (
+        ("args[0]", _NoColumn(1054, "Unknown column 'family'")),
+        ("errno", _NoColumnErrno("unknown column")),
+    ):
+        w = planner_copy({"old": "10.0.0.9"})
+        old_db = OldIpamDB(exc, selects=[[{"ip": "10.0.0.5", "hostname": "nas", "subnet_id": 1}]])
+        w._get_db = lambda old_db=old_db: old_db
+        rows = w._ipam_for_subnets([1])
+        asked = [s[1] for s in old_db.statements]
+        check(
+            rows == [{"ip": "10.0.0.5", "hostname": "nas", "subnet_id": 1}]
+            and len(asked) == 2
+            and "family=4" in asked[0]
+            and "family" not in asked[1]
+            and asked[1] == asked[0].replace("AND family=4 ", "")
+            and old_db.statements[1][2] == (1,),
+            f"_ipam_for_subnets (1.3.3): error 1054 ({label}) is an IPAM Lite before 1.10.0: the read it always was, once (got {asked})",
+        )
+        old_db = OldIpamDB(exc, selects=[[{"ip": "10.0.0.5", "hostname": "nas", "subnet_id": 1}]])
+        w._get_db = lambda old_db=old_db: old_db
+        plan, _d, _s, _l, _sk, why = w._plan_for_target(dict(ipam_row))
+        check(
+            why is None and plan["add"] == [("nas", "10.0.0.5")] and plan["remove"] == ["old"],
+            f"_plan_for_target, ipam source (1.3.3): an IPAM Lite with no family column ({label}) plans its names as before (got {plan}, {why!r})",
+        )
+
+    class TwiceFailDB(FakeDB):
+        """The family read is refused with 1054 and the read without it fails with something else."""
+
+        def execute(self, sql, params=()):
+            super().execute(sql, params)
+            raise _NoColumn(1054, "Unknown column") if "family" in sql else _GoneErr(2006, "MySQL server has gone away")
+
+    w = planner_copy({"old": "10.0.0.9"})
+    twice = TwiceFailDB()
+    w._get_db = lambda: twice
+    try:
+        w._ipam_for_subnets([1])
+        raised = None
+    except Exception as e:
+        raised = e
+    check(
+        isinstance(raised, w._SourceFailed) and len(twice.statements) == 2,
+        f"_ipam_for_subnets (1.3.3): the read without family failing is a failed source, never an empty one (got {raised!r})",
+    )
+    w = planner_copy({"old": "10.0.0.9"})
+    gone = FailDB(_GoneErr(2006, "MySQL server has gone away"))
+    w._get_db = lambda: gone
+    try:
+        w._ipam_for_subnets([1])
+        raised = None
+    except Exception as e:
+        raised = e
+    check(
+        isinstance(raised, w._SourceFailed) and len(gone.statements) == 1,
+        f"_ipam_for_subnets (1.3.3): an error that is not 1054 is not retried without family (got {raised!r}, {gone.statements})",
+    )
+    import json as _json
+
+    _m = _json.loads(pathlib.Path(ROOT, "manifest.json").read_text(encoding="utf-8"))
+    check(
+        _m["version"] == "1.3.3"
+        and _m["requires_jen"] == "7.4.0"
+        and [m["version"] for m in _m["db_migrations"]] == [1, 2, 3, 4, 5, 6, 7],
+        "manifest: 1.3.3 still needs Jen 7.4.0 and adds no migration",
+    )
+
     # the saved subnet scope
     bad_scopes = {
         "not JSON": "not json",

@@ -818,21 +818,42 @@ def _is_missing_table(error):
     return code == 1146 or getattr(error, "errno", None) == 1146
 
 
+def _is_unknown_column(error):
+    """Pure: True when `error` is MySQL/MariaDB's "unknown column" (1054), however the driver carries the code."""
+    args = getattr(error, "args", ())
+    code = args[0] if args else None
+    return code == 1054 or getattr(error, "errno", None) == 1054
+
+
 def _ipam_for_subnets(subnet_ids):
-    """IPAM Lite's entries for these subnets. `[]` only when IPAM Lite is not installed (its table does not exist);
-    any other failure is `_SourceFailed`, never an empty source (the planner removes what is not wanted)."""
+    """IPAM Lite's IPv4 entries for these IPv4 subnets. `[]` only when IPAM Lite is not installed (its table does not exist);
+    any other failure is `_SourceFailed`, never an empty source (the planner removes what is not wanted).
+
+    1.3.3 - from IPAM Lite 1.10.0 the table also holds entries of IPv6 subnets, whose ids are a numbering of their own: an entry of
+    IPv6 subnet 1 is not one of IPv4 subnet 1, and its address is no A record. The read names `family = 4`. An IPAM Lite before
+    1.10.0 has no such column and holds IPv4 only, so there the read is the one it always was."""
     if not subnet_ids:
         return []
     db = None
     try:
         db = _get_db()
         with db.cursor() as cur:
-            cur.execute(
-                f"SELECT ip, label AS hostname, subnet_id FROM ipam_static_entries "  # nosec B608 - only `%s` placeholders are interpolated; every value is bound
-                f"WHERE subnet_kind='kea' AND entry_status IN ('static','planned') "
-                f"AND label IS NOT NULL AND label != '' AND subnet_id IN ({in_placeholders(subnet_ids)})",
-                tuple(subnet_ids),
-            )
+            try:
+                cur.execute(
+                    f"SELECT ip, label AS hostname, subnet_id FROM ipam_static_entries "  # nosec B608 - only `%s` placeholders are interpolated; every value is bound
+                    f"WHERE subnet_kind='kea' AND family=4 AND entry_status IN ('static','planned') "
+                    f"AND label IS NOT NULL AND label != '' AND subnet_id IN ({in_placeholders(subnet_ids)})",
+                    tuple(subnet_ids),
+                )
+            except Exception as e:
+                if not _is_unknown_column(e):
+                    raise
+                cur.execute(
+                    f"SELECT ip, label AS hostname, subnet_id FROM ipam_static_entries "  # nosec B608 - only `%s` placeholders are interpolated; every value is bound
+                    f"WHERE subnet_kind='kea' AND entry_status IN ('static','planned') "
+                    f"AND label IS NOT NULL AND label != '' AND subnet_id IN ({in_placeholders(subnet_ids)})",
+                    tuple(subnet_ids),
+                )
             return cur.fetchall()
     except Exception as e:
         if _is_missing_table(e):

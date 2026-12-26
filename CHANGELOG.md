@@ -1,5 +1,13 @@
 # Local DNS Sync Plugin — Changelog
 
+## [1.3.3] - 2026-12-25
+
+The read of IPAM Lite's entries names its family. `requires_jen` (7.4.0), `plugin_api` (3) and `kea_stores` are unchanged and there is no migration.
+
+### Fixed: an IPAM entry of an IPv6 subnet is not an IPv4 entry
+
+From IPAM Lite 1.10.0 its table also holds entries of IPv6 subnets. An IPv6 subnet id and an IPv4 subnet id are two numberings, and this plugin reads IPAM's entries by IPv4 subnet id: with IPAM Lite 1.10.0 installed, an entry for an address in IPv6 subnet 1 would have been read as an entry of IPv4 subnet 1, and its label offered as a name for an address that is no A record. The read now asks for `family = 4`. An IPAM Lite before 1.10.0 has no such column and holds IPv4 only; there the read is the one it always was, so the two plugins can be updated in either order. AAAA records still come from Kea's IPv6 leases and reservations only, as in 1.3.0; IPAM's IPv6 entries are not a source of them.
+
 ## [1.3.2] - 2026-12-21
 
 One name is now one client in the FINAL names too, and an IPv6 lease with no captured hardware address can be matched by its DUID. 1.3.1 said "one name is one client" and made it true for the bare name only: when two IPv4 clients both sent `nasr`, the A half named them `nasr` and `nasr-2`, and an IPv6-only client whose own hostname was literally `nasr-2` matched no A record by name, kept `nasr-2`, and got an AAAA record on the name the A half had just given another client. `requires_jen` (7.4.0), `plugin_api` (3) and `kea_stores` are unchanged and there is no migration. Update Jen to 7.4.0-beta.3 or later first.

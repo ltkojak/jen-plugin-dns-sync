@@ -300,6 +300,13 @@ def ipv6_checks():
     )
     got_l, _r = p.pick_candidates6(leases_in, [], set(), m6)
     check(got_l == [], "pick_candidates6: an empty scope wants nothing")
+    # 1.3.4 (Q286 KM) - an IPv4-mapped address is no AAAA record, whichever way it is spelled (R7)
+    mm = {1: {"cidr": "::ffff:0:0/96", "paired_subnet4_id": 1}}
+    for text in ("::ffff:10.0.0.1", "::ffff:a00:1"):
+        got_l, got_r = p.pick_candidates6(
+            [lease(text, "mapped")], [reservation([text], "mapped-res", ident="DD93")], {1}, mm
+        )
+        check(got_l == [] and got_r == [], f"pick_candidates6 (KM): {text} is in no record (got {got_l}, {got_r})")
     res_in = [
         reservation(["fd00:1::100", "fd00:1::101"], "printer", ident="DD99"),
         reservation([], "prefix-only", ident="DD98", prefixes=["fd00:1:1::/64"]),
@@ -2905,10 +2912,10 @@ def main():
 
     _m = _json.loads(pathlib.Path(ROOT, "manifest.json").read_text(encoding="utf-8"))
     check(
-        _m["version"] == "1.3.3"
+        _m["version"] == "1.3.4"
         and _m["requires_jen"] == "7.4.0"
         and [m["version"] for m in _m["db_migrations"]] == [1, 2, 3, 4, 5, 6, 7],
-        "manifest: 1.3.3 still needs Jen 7.4.0 and adds no migration",
+        "manifest: 1.3.4 still needs Jen 7.4.0 and adds no migration",
     )
 
     # the saved subnet scope

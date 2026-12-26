@@ -236,6 +236,15 @@ def canonical_ip(text):
     return addr.compressed
 
 
+def is_mapped(text):
+    """Pure (1.3.4): True for an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`). It is an IPv4 address, no AAAA record, and its
+    text differs between releases of Python, so it is never stored."""
+    try:
+        return ipaddress.IPv6Address(str(text).strip()).ipv4_mapped is not None
+    except ValueError:
+        return False
+
+
 def normalize_name(raw):
     """Pure: an RFC-1123 DNS label -> (name, None) | (None, reason).
     Lower-cases and maps '_' to '-' (a common hostname habit that isn't
@@ -897,7 +906,7 @@ def pick_candidates6(leases, reservations, wanted, subnet6_map, macs=None):
         if pair is None or pair not in wanted:
             continue
         hostname = row.get("hostname") or ""
-        addresses = [a for a in (row.get("addresses") or ()) if ip_family(a) == 6]
+        addresses = [a for a in (row.get("addresses") or ()) if ip_family(a) == 6 and not is_mapped(a)]
         if not hostname or not addresses:
             continue
         entry = {"ip": canonical_ip(addresses[0]), "hostname": hostname, "subnet_id": pair}
@@ -911,6 +920,8 @@ def pick_candidates6(leases, reservations, wanted, subnet6_map, macs=None):
     groups = {}
     for row in leases or []:
         if row.get("lease_type") != "IA_NA" or not row.get("hostname") or ip_family(row.get("address")) != 6:
+            continue
+        if is_mapped(row["address"]):
             continue
         pair = pair_of_subnet6(row.get("subnet_id"), subnet6_map)
         if pair is None or pair not in wanted:

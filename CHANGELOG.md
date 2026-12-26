@@ -1,12 +1,24 @@
 # Local DNS Sync Plugin — Changelog
 
+## [1.3.4] - 2026-12-26
+
+`requires_jen` (7.4.0), `plugin_api` (3) and `kea_stores` are unchanged and there is no migration.
+
+### Fixed: an IPv4-mapped IPv6 address is not published as an AAAA record
+
+An address written as `::ffff:10.0.0.1` is the IPv4 address 10.0.0.1 in IPv6 clothes, and it is spelled differently by different releases of Python, so a record kept as text could stop matching itself after a system update. A lease or a reservation of kea-dhcp6 that holds one is now left out of the sync, the way Host Watchdog refuses such a target. No other address is affected.
+
+### Corrected: the two plugins cannot be updated in either order
+
+The entry for 1.3.3 said that this plugin and IPAM Lite could be updated in either order. That holds for this version with an older IPAM Lite, not the other way about: a copy of this plugin from before 1.3.3 reads IPAM Lite 1.10.0's IPv6 entries as entries of the IPv4 subnet with the same number. Update this plugin before IPAM Lite 1.10.0, or at the same time. A copy installed from Settings, Plugins that is older than the one Jen ships no longer runs in its place from Jen 7.4.0-beta.5: the newer of the two is loaded.
+
 ## [1.3.3] - 2026-12-25
 
 The read of IPAM Lite's entries names its family. `requires_jen` (7.4.0), `plugin_api` (3) and `kea_stores` are unchanged and there is no migration.
 
 ### Fixed: an IPAM entry of an IPv6 subnet is not an IPv4 entry
 
-From IPAM Lite 1.10.0 its table also holds entries of IPv6 subnets. An IPv6 subnet id and an IPv4 subnet id are two numberings, and this plugin reads IPAM's entries by IPv4 subnet id: with IPAM Lite 1.10.0 installed, an entry for an address in IPv6 subnet 1 would have been read as an entry of IPv4 subnet 1, and its label offered as a name for an address that is no A record. The read now asks for `family = 4`. An IPAM Lite before 1.10.0 has no such column and holds IPv4 only; there the read is the one it always was, so the two plugins can be updated in either order. AAAA records still come from Kea's IPv6 leases and reservations only, as in 1.3.0; IPAM's IPv6 entries are not a source of them.
+From IPAM Lite 1.10.0 its table also holds entries of IPv6 subnets. An IPv6 subnet id and an IPv4 subnet id are two numberings, and this plugin reads IPAM's entries by IPv4 subnet id: with IPAM Lite 1.10.0 installed, an entry for an address in IPv6 subnet 1 would have been read as an entry of IPv4 subnet 1, and its label offered as a name for an address that is no A record. The read now asks for `family = 4`. An IPAM Lite before 1.10.0 has no such column and holds IPv4 only; there the read is the one it always was. (Corrected in 1.3.4: that does not let the two be updated in either order. Update this plugin before IPAM Lite 1.10.0 or at the same time, because an earlier copy of this plugin reads IPAM's IPv6 entries as IPv4 ones.) AAAA records still come from Kea's IPv6 leases and reservations only, as in 1.3.0; IPAM's IPv6 entries are not a source of them.
 
 ## [1.3.2] - 2026-12-21
 
